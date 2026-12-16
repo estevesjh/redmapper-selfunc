@@ -1,6 +1,6 @@
 # Sightline Richness Kernel
 
-`Python` · `redmapper-selfunc` (`src/redmapper_selfunc/selection/sightline_kernel.py`) · `Layer 3: Selection` · `~0.44 ms / call (Cannon)`
+`Python` · `redmapper-selfunc` (`src/redmapper_selfunc/selection/sightline_kernel.py`) · `Layer 3: Selection` · `~0.82 ms / batched call (24.8 s CPU total, Cannon)`
 
 Evaluates the conditional 2-halo sightline richness distribution $P(\lambda_{\mathrm{2h}} \mid \lambda_{\mathrm{1h}}, z)$, the intrinsic Schechter richness abundance $\phi_{\mathrm{1h}}(\lambda_{\mathrm{1h}})$, and the total optical selection function $S_\lambda(\ge \lambda_{\mathrm{cut}} \mid \lambda_{\mathrm{1h}}, z)$.
 
