@@ -1,68 +1,60 @@
-/* redmapper-selfunc Sphinx Wagtail Theme overrides (deep slate-navy + crimson accent) */
+/*
+ * redmapper-selfunc docs theme override (matching CLensPy docs).
+ *
+ * Uses Sanzo Wada combination vol1-267
+ * (https://shikifucodex.com/combination/vol1/267):
+ *   - Blue (#006eb8) -> primary
+ *   - Yellow Orange (#f99d1b) -> accent
+ *   - Cream Yellow (#fdbf68) & Benzol Green (#00978d) available for figures
+ * -dark/-darker and --dark-* surfaces are derived from the same primary hue
+ * via HSL so neither light nor dark mode leaks Bootstrap's stock purple.
+ */
 
 :root {
-  --rmsf-primary: #0b3c5d;
-  --rmsf-accent: #8c1d40;
-  --rmsf-accent-light: #d96b88;
-  --dark-page: #111822;
-  --dark-surface: #17212e;
-  --dark-btn: #1f2d3f;
-  --dark-btn-border: #2f435c;
-  --dark-border: #26384e;
+  --rmsf-primary: #006eb8;
+  --rmsf-primary-dark: #005085;
+  --rmsf-primary-darker: #003152;
+  --rmsf-accent: #f99d1b;
+  --rmsf-dark-page: #111b22;
+  --rmsf-dark-surface: #192934;
+  --rmsf-dark-border: #284153;
+  --rmsf-dark-btn: #2e4c60;
+  --rmsf-dark-btn-border: #35576e;
+  --rmsf-accent-light: #fbb757;
 }
 
-/* Known bug #1 fix: wrap long dotted Python identifiers in the sidebar TOC */
-.site-toc a {
-  overflow-wrap: anywhere;
-  word-break: break-word;
-}
-
-.bg-primary,
-header.bg-primary {
-  background-color: var(--rmsf-primary) !important;
-}
-
-a {
-  color: var(--rmsf-primary);
-}
-
-a:hover,
-a:focus {
-  color: var(--rmsf-accent);
-}
-
-/* Known bug #2 fix: remove Bootstrap stock purple/indigo leaks in dark mode */
+/* Dark mode overrides (eliminates sphinx_wagtail_theme stock indigo leaks) */
 body.theme-dark {
-  background-color: var(--dark-page);
+  background-color: var(--rmsf-dark-page);
 }
 
 body.theme-dark #main {
-  background-color: var(--dark-surface);
+  background-color: var(--rmsf-dark-surface);
 }
 
 body.theme-dark .btn-light {
-  color: #ffffff;
-  background-color: var(--dark-btn);
-  border-color: var(--dark-btn-border);
+  color: #fff;
+  background-color: var(--rmsf-dark-btn);
+  border-color: var(--rmsf-dark-btn-border);
 }
 
 body.theme-dark .btn-light:hover,
 body.theme-dark .btn-light:focus,
 body.theme-dark .btn-light:not(:disabled):not(.disabled):active {
-  background-color: var(--dark-btn-border);
-  border-color: var(--dark-btn-border);
+  background-color: var(--rmsf-dark-btn-border);
+  border-color: var(--rmsf-dark-btn-border);
 }
 
 body.theme-dark .form-control {
-  color: #ffffff;
-  background-color: var(--dark-btn);
-  border-color: var(--dark-border);
+  color: #fff;
+  background-color: var(--rmsf-dark-btn);
+  border-color: var(--rmsf-dark-border);
 }
 
 body.theme-dark .input-group-text,
 body.theme-dark .input-group-text.bg-white {
-  background-color: var(--dark-btn) !important;
-  border-color: var(--dark-border);
+  background-color: var(--rmsf-dark-btn) !important;
+  border-color: var(--rmsf-dark-border);
 }
 
 body.theme-dark hr,
@@ -75,13 +67,13 @@ body.theme-dark .border-left,
 body.theme-dark .sidebar-container,
 body.theme-dark .search li,
 body.theme-dark blockquote {
-  border-color: var(--dark-border) !important;
+  border-color: var(--rmsf-dark-border) !important;
 }
 
 body.theme-dark table.docutils:not(.field-list),
 body.theme-dark table.docutils:not(.field-list) thead th {
   background-color: transparent;
-  border-color: var(--dark-border);
+  border-color: var(--rmsf-dark-border);
 }
 
 body.theme-dark a:focus,
@@ -89,4 +81,105 @@ body.theme-dark a:hover,
 body.theme-dark .btn-link:focus,
 body.theme-dark .btn-link:hover {
   color: var(--rmsf-accent-light);
+}
+
+/* Links */
+a,
+.btn-link,
+.page-link,
+.current > a {
+  color: var(--rmsf-primary);
+}
+
+a {
+  text-decoration-color: var(--rmsf-accent);
+}
+
+a:hover {
+  color: var(--rmsf-primary-darker);
+}
+
+/* Header / footer bars */
+.bg-primary,
+header.bg-primary {
+  background-color: var(--rmsf-primary-darker) !important;
+}
+
+.text-primary {
+  color: var(--rmsf-primary) !important;
+}
+
+.border-primary {
+  border-color: var(--rmsf-primary) !important;
+}
+
+/* Buttons */
+.btn-primary,
+.btn-primary.disabled,
+.btn-primary:disabled,
+.badge-primary,
+.progress-bar,
+.list-group-item.active,
+.dropdown-item.active,
+.dropdown-item:active,
+.show > .nav-link,
+.active.show > .btn-outline-primary.dropdown-toggle {
+  background-color: var(--rmsf-primary);
+  border-color: var(--rmsf-primary);
+}
+
+.btn-primary:hover,
+.btn-primary:focus {
+  background-color: var(--rmsf-primary-dark);
+  border-color: var(--rmsf-primary-dark);
+}
+
+.btn-outline-primary {
+  color: var(--rmsf-primary);
+  border-color: var(--rmsf-primary);
+}
+
+.btn-outline-primary:hover,
+.btn-outline-primary.disabled,
+.btn-outline-primary:disabled {
+  background-color: var(--rmsf-primary);
+  border-color: var(--rmsf-primary);
+}
+
+/* Sidebar table of contents: active/current page */
+.current > .toctree-expand,
+.toctree-expand {
+  background-color: var(--rmsf-primary);
+}
+
+.rst-current-version {
+  background-color: var(--rmsf-primary);
+}
+
+/* Code blocks */
+pre {
+  background-color: var(--rmsf-primary-darker);
+}
+
+/* Search box */
+.form-control:focus {
+  border-color: var(--rmsf-primary);
+  box-shadow: 0 0 0 0.2rem rgba(0, 110, 184, 0.25);
+}
+
+.input-group-text {
+  border-color: #dedede;
+}
+
+/* Wrap long dotted Python identifiers in the sidebar TOC */
+.site-toc a {
+  overflow-wrap: anywhere;
+  word-break: break-word;
+}
+
+/* Center docutils images when `:align: center` is used */
+img.align-center {
+  display: block;
+  margin-left: auto;
+  margin-right: auto;
 }
