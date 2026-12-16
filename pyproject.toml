@@ -12,6 +12,7 @@ authors = [{ name = "Johnny H. Esteves" }]
 requires-python = ">=3.11,<3.13"
 dependencies = [
     "numpy>=2.0,<2.3",
+    "numba>=0.61",
     "scipy>=1.13",
     "astropy>=7.0",
     "h5py>=3.11",
@@ -94,6 +95,7 @@ module = [
     "healsparse.*",
     "esutil.*",
     "scipy.*",
+    "numba.*",
     "h5py.*",
     "astropy.*",
 ]

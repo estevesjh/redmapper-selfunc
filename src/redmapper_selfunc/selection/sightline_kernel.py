@@ -10,17 +10,144 @@ import numpy as np
 from numpy.typing import NDArray
 from scipy.special import log_ndtr, ndtr
 
+try:
+    from numba import njit as _numba_njit
+
+    _HAS_NUMBA = True
+    njit: Any = _numba_njit
+except ImportError:  # pragma: no cover
+    _HAS_NUMBA = False
+
+    def _fallback_njit(*args: Any, **kwargs: Any) -> Any:
+        def _wrap(fn: Any) -> Any:
+            return fn
+
+        return _wrap
+
+    njit = _fallback_njit
+
 from redmapper_selfunc.selection.percolation import percolation_survival
 from redmapper_selfunc.utils.model_parameters import SelectionModelParams
 from redmapper_selfunc.utils.timing import timed
 
 FloatArray = NDArray[np.float64]
 
+_INV_SQRT2 = 1.0 / math.sqrt(2.0)
+_HALF_LOG2PI = 0.5 * math.log(2.0 * math.pi)
 _U24_LEG, _W24_LEG = np.polynomial.legendre.leggauss(24)
 _U24_01 = 0.5 * (_U24_LEG + 1.0)
 _W24_01 = 0.5 * _W24_LEG
 
 _PERC_NORM_CACHE: dict[tuple[Any, ...], FloatArray] = {}
+_KERNEL_TABLE_CACHE: dict[tuple[Any, ...], tuple[FloatArray, FloatArray, FloatArray, FloatArray, FloatArray]] = {}
+
+
+@njit(cache=True, inline="always")
+def _log_ndtr_scalar(x: float) -> float:
+    if x > 0.0:
+        return math.log1p(-0.5 * math.erfc(x * _INV_SQRT2))
+    if x >= -25.0:
+        return math.log(0.5 * math.erfc(-x * _INV_SQRT2))
+    inv_x2 = 1.0 / (x * x)
+    poly = 1.0 + inv_x2 * (
+        -1.0
+        + inv_x2
+        * (
+            3.0
+            + inv_x2
+            * (-15.0 + inv_x2 * (105.0 + inv_x2 * (-945.0 + inv_x2 * (10395.0 - 135135.0 * inv_x2))))
+        )
+    )
+    return -0.5 * x * x - _HALF_LOG2PI - math.log(-x) + math.log(poly)
+
+
+@njit(cache=True)
+def _solve_truncated_log_mean_numba(
+    mu_a: FloatArray,
+    a: FloatArray,
+    s: FloatArray,
+    lmin: FloatArray,
+) -> FloatArray:
+    n = mu_a.shape[0]
+    out = np.empty(n, dtype=np.float64)
+    for i in range(n):
+        mv = mu_a[i] if mu_a[i] > 0.10 else 0.10
+        av = a[i] if a[i] > 0.05 else 0.05
+        sv = s[i]
+        if sv < 0.08:
+            sv = 0.08
+        elif sv > 1.50:
+            sv = 1.50
+        lv = lmin[i] if lmin[i] > 0.0 else 0.0
+        target = mv + av
+        if target < 1e-6:
+            target = 1e-6
+        floor = lv + av
+        if floor < 1e-6:
+            floor = 1e-6
+        log_t = math.log(target)
+        log_a = math.log(floor)
+        half_s2 = 0.5 * sv * sv
+        inv_s = 1.0 / sv
+        mu = log_t - half_s2
+        for _ in range(3):
+            z0 = (log_a - mu) * inv_s
+            u1 = sv - z0
+            u0 = -z0
+            lp1 = _log_ndtr_scalar(u1)
+            lp0 = _log_ndtr_scalar(u0)
+            f_val = mu + half_s2 + lp1 - lp0 - log_t
+            e1 = -0.5 * u1 * u1 - _HALF_LOG2PI - lp1
+            if e1 < -50.0:
+                e1 = -50.0
+            elif e1 > 50.0:
+                e1 = 50.0
+            e0 = -0.5 * u0 * u0 - _HALF_LOG2PI - lp0
+            if e0 < -50.0:
+                e0 = -50.0
+            elif e0 > 50.0:
+                e0 = 50.0
+            m1 = math.exp(e1)
+            m0 = math.exp(e0)
+            df = 1.0 + (m1 - m0) * inv_s
+            if df < 0.05:
+                df = 0.05
+            elif df > 1.05:
+                df = 1.05
+            mu = mu - f_val / df
+        out[i] = mu
+    return out
+
+
+def _solve_truncated_log_mean_numpy(
+    mu_2h: FloatArray,
+    lam_bkg_local: FloatArray,
+    sig_cond: FloatArray,
+    lam_min: FloatArray | float = 0.0,
+) -> FloatArray:
+    """Pure-NumPy reference implementation of truncated conditional log-mean inversion."""
+    mu_a = np.maximum(np.asarray(mu_2h, dtype=np.float64), 0.10)
+    a = np.maximum(np.asarray(lam_bkg_local, dtype=np.float64), 0.05)
+    s = np.clip(np.asarray(sig_cond, dtype=np.float64), 0.08, 1.50)
+    lmin = np.maximum(np.asarray(lam_min, dtype=np.float64), 0.0)
+    target = np.maximum(mu_a + a, 1e-6)
+    floor = np.maximum(lmin + a, 1e-6)
+    log_t = np.log(target)
+    log_a = np.log(floor)
+
+    mu = log_t - 0.5 * s * s
+    for _ in range(3):
+        z0 = (log_a - mu) / s
+        u1 = s - z0
+        u0 = -z0
+        lp1 = log_ndtr(u1)
+        lp0 = log_ndtr(u0)
+        f_val = mu + 0.5 * s * s + lp1 - lp0 - log_t
+        m1 = np.exp(np.clip(-0.5 * u1 * u1 - _HALF_LOG2PI - lp1, -50.0, 50.0))
+        m0 = np.exp(np.clip(-0.5 * u0 * u0 - _HALF_LOG2PI - lp0, -50.0, 50.0))
+        df = np.clip(1.0 + (m1 - m0) / s, 0.05, 1.05)
+        mu = mu - f_val / df
+    return mu
 
 
 def corr_1h_2h_to_log_rho12(
@@ -42,31 +169,25 @@ def solve_truncated_log_mean(
     lam_bkg_local: FloatArray,
     sig_cond: FloatArray,
     lam_min: FloatArray | float = 0.0,
+    *,
+    use_numba: bool = True,
 ) -> FloatArray:
     """Invert exact truncated conditional mean in 3 Newton steps from untruncated guess."""
-    mu_a = np.maximum(np.asarray(mu_2h, dtype=np.float64), 0.10)
-    a = np.maximum(np.asarray(lam_bkg_local, dtype=np.float64), 0.05)
-    s = np.clip(np.asarray(sig_cond, dtype=np.float64), 0.08, 1.50)
-    lmin = np.maximum(np.asarray(lam_min, dtype=np.float64), 0.0)
-    target = np.maximum(mu_a + a, 1e-6)
-    floor = np.maximum(lmin + a, 1e-6)
-    log_t = np.log(target)
-    log_a = np.log(floor)
-
-    mu = log_t - 0.5 * s * s
-    half_log2pi = 0.5 * math.log(2.0 * math.pi)
-    for _ in range(3):
-        z0 = (log_a - mu) / s
-        u1 = s - z0
-        u0 = -z0
-        lp1 = log_ndtr(u1)
-        lp0 = log_ndtr(u0)
-        f_val = mu + 0.5 * s * s + lp1 - lp0 - log_t
-        m1 = np.exp(np.clip(-0.5 * u1 * u1 - half_log2pi - lp1, -50.0, 50.0))
-        m0 = np.exp(np.clip(-0.5 * u0 * u0 - half_log2pi - lp0, -50.0, 50.0))
-        df = np.clip(1.0 + (m1 - m0) / s, 0.05, 1.05)
-        mu = mu - f_val / df
-    return mu
+    if not (use_numba and _HAS_NUMBA):
+        return _solve_truncated_log_mean_numpy(mu_2h, lam_bkg_local, sig_cond, lam_min)
+    mu_b, a_b, s_b, lmin_b = np.broadcast_arrays(
+        np.asarray(mu_2h, dtype=np.float64),
+        np.asarray(lam_bkg_local, dtype=np.float64),
+        np.asarray(sig_cond, dtype=np.float64),
+        np.asarray(lam_min, dtype=np.float64),
+    )
+    out_flat = _solve_truncated_log_mean_numba(
+        np.ascontiguousarray(mu_b.ravel(), dtype=np.float64),
+        np.ascontiguousarray(a_b.ravel(), dtype=np.float64),
+        np.ascontiguousarray(s_b.ravel(), dtype=np.float64),
+        np.ascontiguousarray(lmin_b.ravel(), dtype=np.float64),
+    )
+    return out_flat.reshape(mu_b.shape)
 
 
 def truncated_detected_mean_2h(
@@ -241,33 +362,17 @@ def moments_2h_uncorrelated(
     return mu_2h, var_2h
 
 
-@timed
-def eval_sightline_kernel_params(
-    lam_1h: FloatArray | float,
+def _eval_sightline_kernel_exact(
+    l1_eval: FloatArray,
     sel_p: dict[str, float],
     params: SelectionModelParams,
+    lam_rnd_fn: Callable[[FloatArray | float], FloatArray],
+    dln_lrnd_fn: Callable[[FloatArray | float], FloatArray],
+    xi_bundle: dict[str, Any],
     *,
-    lam_rnd_fn: Callable[[FloatArray | float], FloatArray] | None = None,
-    dln_lrnd_fn: Callable[[FloatArray | float], FloatArray] | None = None,
-    xi_bundle: dict[str, Any] | None = None,
-    use_calibration_floor: bool = False,
     return_det_mean: bool = False,
-    force_uncorrelated: bool = False,
 ) -> tuple[FloatArray, FloatArray, FloatArray, FloatArray]:
-    """Evaluate conditional sightline kernel parameters ``(mu_y2, sig_y2, a_2h, mu_2h)``."""
     bounds = params.domain_bounds
-    if force_uncorrelated or not params.physics_assumptions.use_correlated_sightline_kernel:
-        floor = 1.0 if use_calibration_floor else bounds.lambda_1h_kernel_min
-        mu_ln, sig_ln, a_2h = eval_uncorrelated_kernel_params(lam_1h, sel_p, l1_floor=floor)
-        mu_2h, _ = moments_2h_uncorrelated(
-            lam_1h, sel_p, lambda_cut_min=bounds.lambda_cut_min, lambda_ob_max=bounds.lambda_ob_max
-        )
-        return mu_ln, sig_ln, a_2h, mu_2h
-
-    if lam_rnd_fn is None or dln_lrnd_fn is None or xi_bundle is None:
-        raise ValueError("Correlated sightline kernel requires lam_rnd_fn, dln_lrnd_fn, and xi_bundle")
-
-    l1_eval = np.maximum(np.asarray(lam_1h, dtype=np.float64), bounds.lambda_1h_min)
     l1_a = np.maximum(l1_eval, bounds.lambda_1h_kernel_min)
     r20 = l1_a / 20.0
     mu_2h_cond, lam_bkg_local = compute_frame_a_mu2h_and_offset(l1_eval, sel_p, lam_rnd_fn, params)
@@ -294,6 +399,123 @@ def eval_sightline_kernel_params(
     else:
         mu_2h_out = mu_2h_cond
     return mu_y2_cond, sig_y2_cond, lam_bkg_local, mu_2h_out
+
+
+def _get_sightline_kernel_table(
+    sel_p: dict[str, float],
+    params: SelectionModelParams,
+    lam_rnd_fn: Callable[[FloatArray | float], FloatArray],
+    dln_lrnd_fn: Callable[[FloatArray | float], FloatArray],
+    xi_bundle: dict[str, Any],
+    *,
+    return_det_mean: bool = False,
+    cache_tag: str = "",
+) -> tuple[FloatArray, FloatArray, FloatArray, FloatArray, FloatArray]:
+    bounds = params.domain_bounds
+    phys = params.physics_assumptions
+    key: tuple[Any, ...] = (
+        cache_tag,
+        id(lam_rnd_fn),
+        id(dln_lrnd_fn),
+        id(xi_bundle),
+        float(xi_bundle.get("f_mis", 0.25)),
+        float(xi_bundle.get("tau_mis", 0.18)),
+        bool(return_det_mean),
+        bool(phys.use_two_way_corr_1h_2h),
+        bool(phys.clip_two_way_corr_1h_2h),
+        float(bounds.lambda_1h_min),
+        float(bounds.lambda_1h_kernel_min),
+        float(bounds.lambda_cut_min),
+        float(bounds.lambda_ob_max),
+        float(sel_p["lambda_lss_lambda20"]),
+        float(sel_p["beta_mu_2h"]),
+        float(sel_p["sigma_ln_lambda_2h_lambda20"]),
+        float(sel_p["gamma_sigma_2h"]),
+        float(sel_p["beta_local_env"]),
+    )
+    cached = _KERNEL_TABLE_CACHE.get(key)
+    if cached is not None:
+        return cached
+    l1_base = np.geomspace(bounds.lambda_1h_min, bounds.lambda_ob_max, 1024, dtype=np.float64)
+    breaks = np.array(
+        [bounds.lambda_1h_min, 1.0, bounds.lambda_1h_kernel_min, bounds.lambda_cut_min, bounds.lambda_ob_max],
+        dtype=np.float64,
+    )
+    breaks = breaks[(breaks >= bounds.lambda_1h_min) & (breaks <= bounds.lambda_ob_max)]
+    l1_grid = np.unique(np.concatenate([l1_base, breaks]))
+    log_l1_grid = np.log(l1_grid)
+    mu_g, sig_g, a_g, mu2h_g = _eval_sightline_kernel_exact(
+        l1_grid,
+        sel_p,
+        params,
+        lam_rnd_fn,
+        dln_lrnd_fn,
+        xi_bundle,
+        return_det_mean=return_det_mean,
+    )
+    entry = (log_l1_grid, mu_g, sig_g, a_g, mu2h_g)
+    if len(_KERNEL_TABLE_CACHE) > 256:
+        _KERNEL_TABLE_CACHE.clear()
+    _KERNEL_TABLE_CACHE[key] = entry
+    return entry
+
+
+@timed
+def eval_sightline_kernel_params(
+    lam_1h: FloatArray | float,
+    sel_p: dict[str, float],
+    params: SelectionModelParams,
+    *,
+    lam_rnd_fn: Callable[[FloatArray | float], FloatArray] | None = None,
+    dln_lrnd_fn: Callable[[FloatArray | float], FloatArray] | None = None,
+    xi_bundle: dict[str, Any] | None = None,
+    use_calibration_floor: bool = False,
+    return_det_mean: bool = False,
+    force_uncorrelated: bool = False,
+    cache_tag: str = "",
+    use_table: bool = True,
+) -> tuple[FloatArray, FloatArray, FloatArray, FloatArray]:
+    """Evaluate conditional sightline kernel parameters ``(mu_y2, sig_y2, a_2h, mu_2h)``."""
+    bounds = params.domain_bounds
+    if force_uncorrelated or not params.physics_assumptions.use_correlated_sightline_kernel:
+        floor = 1.0 if use_calibration_floor else bounds.lambda_1h_kernel_min
+        mu_ln, sig_ln, a_2h = eval_uncorrelated_kernel_params(lam_1h, sel_p, l1_floor=floor)
+        mu_2h, _ = moments_2h_uncorrelated(
+            lam_1h, sel_p, lambda_cut_min=bounds.lambda_cut_min, lambda_ob_max=bounds.lambda_ob_max
+        )
+        return mu_ln, sig_ln, a_2h, mu_2h
+
+    if lam_rnd_fn is None or dln_lrnd_fn is None or xi_bundle is None:
+        raise ValueError("Correlated sightline kernel requires lam_rnd_fn, dln_lrnd_fn, and xi_bundle")
+
+    l1_eval = np.maximum(np.asarray(lam_1h, dtype=np.float64), bounds.lambda_1h_min)
+    if use_table and l1_eval.size > 128:
+        log_grid, mu_g, sig_g, a_g, mu2h_g = _get_sightline_kernel_table(
+            sel_p,
+            params,
+            lam_rnd_fn,
+            dln_lrnd_fn,
+            xi_bundle,
+            return_det_mean=return_det_mean,
+            cache_tag=cache_tag,
+        )
+        log_l1 = np.log(np.clip(l1_eval, bounds.lambda_1h_min, bounds.lambda_ob_max))
+        return (
+            np.interp(log_l1, log_grid, mu_g),
+            np.interp(log_l1, log_grid, sig_g),
+            np.interp(log_l1, log_grid, a_g),
+            np.interp(log_l1, log_grid, mu2h_g),
+        )
+
+    return _eval_sightline_kernel_exact(
+        l1_eval,
+        sel_p,
+        params,
+        lam_rnd_fn,
+        dln_lrnd_fn,
+        xi_bundle,
+        return_det_mean=return_det_mean,
+    )
 
 
 def _perc_norm_lookup(
@@ -375,6 +597,7 @@ def p_lob_given_l1h_calibration(
     lam_rnd_fn: Callable[[FloatArray | float], FloatArray] | None = None,
     dln_lrnd_fn: Callable[[FloatArray | float], FloatArray] | None = None,
     xi_bundle: dict[str, Any] | None = None,
+    cache_tag: str = "",
 ) -> FloatArray:
     """Conditional density P(lambda_ob | lambda_1h, z) used during stacked profile calibration."""
     bounds = params.domain_bounds
@@ -392,7 +615,13 @@ def p_lob_given_l1h_calibration(
         return np.where(valid, np.maximum(pdf, 1e-300), 0.0)
 
     mu_y2, sig_y2, a_2h, _ = eval_sightline_kernel_params(
-        l1_a, sel_p, params, lam_rnd_fn=lam_rnd_fn, dln_lrnd_fn=dln_lrnd_fn, xi_bundle=xi_bundle
+        l1_a,
+        sel_p,
+        params,
+        lam_rnd_fn=lam_rnd_fn,
+        dln_lrnd_fn=dln_lrnd_fn,
+        xi_bundle=xi_bundle,
+        cache_tag=cache_tag,
     )
     l2h = lob_a - l1_a
     valid = (l2h >= 0.0) & (lob_a >= bounds.lambda_cut_min)
@@ -430,6 +659,7 @@ def p_lob_given_l1h_percolated(
         dln_lrnd_fn=dln_lrnd_fn,
         xi_bundle=xi_bundle,
         force_uncorrelated=force_uncorrelated,
+        cache_tag=cache_tag,
     )
     norm_val = _perc_norm_lookup(
         l1_a,

@@ -21,6 +21,7 @@ from redmapper_selfunc.richness_field.member_richness_inference import (
 from redmapper_selfunc.richness_field.radial_richness_profile import (
     build_slice_context,
     eval_radial_profile,
+    eval_radial_profile_batch,
 )
 from redmapper_selfunc.richness_field.sightline_richness import (
     measure_sightline_field,
@@ -32,6 +33,7 @@ __all__ = [
     "deconvolve_all_slices",
     "deconvolve_cluster_slice",
     "eval_radial_profile",
+    "eval_radial_profile_batch",
     "fit_stacked_profile",
     "measure_annular_field_cells",
     "measure_sightline_field",

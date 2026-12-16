@@ -9,11 +9,27 @@ import math
 from typing import Any
 
 import numpy as np
-from clenspy.selection.miscentering_kernel import miscentered_sigma
+from clenspy.selection.miscentering_kernel import _clustered_nodes
 from numpy.polynomial.laguerre import laggauss
 from numpy.polynomial.legendre import leggauss
 from numpy.typing import NDArray
 from scipy.interpolate import CubicSpline
+
+try:
+    from numba import njit as _numba_njit
+
+    _HAS_NUMBA = True
+    njit: Any = _numba_njit
+except ImportError:  # pragma: no cover
+    _HAS_NUMBA = False
+
+    def _fallback_njit(*args: Any, **kwargs: Any) -> Any:
+        def _wrap(fn: Any) -> Any:
+            return fn
+
+        return _wrap
+
+    njit = _fallback_njit
 
 from redmapper_selfunc.cosmology.background import (
     CosmologyBundle,
@@ -33,8 +49,18 @@ from redmapper_selfunc.utils.timing import timed
 FloatArray = NDArray[np.float64]
 
 _GL_L_NODES, _GL_L_WTS = leggauss(16)
-_GL_R_NODES, _GL_R_WTS = leggauss(6)
+_GL_L_U = np.ascontiguousarray(0.5 * (_GL_L_NODES + 1.0), dtype=np.float64)
+_GL_L_WU = np.ascontiguousarray(0.5 * _GL_L_WTS, dtype=np.float64)
+_GL_L_U2 = np.ascontiguousarray(_GL_L_U * _GL_L_U, dtype=np.float64)
+_GL_L_2UWU = np.ascontiguousarray(2.0 * _GL_L_U * _GL_L_WU, dtype=np.float64)
+_GL_R_NODES_RAW, _GL_R_WTS_RAW = leggauss(6)
+_GL_R_NODES = np.ascontiguousarray(_GL_R_NODES_RAW, dtype=np.float64)
+_GL_R_WTS = np.ascontiguousarray(_GL_R_WTS_RAW, dtype=np.float64)
+_AZ_T14, _AZ_W14 = _clustered_nodes(14)
+_AZ_SIN2_14 = np.ascontiguousarray(np.sin(0.5 * _AZ_T14) ** 2, dtype=np.float64)
+_AZ_W_OVER_PI_14 = np.ascontiguousarray(_AZ_W14 / math.pi, dtype=np.float64)
 _LAG_CACHE: dict[int, tuple[FloatArray, FloatArray]] = {}
+_EINASTO_BATCH_CACHE: dict[tuple[Any, ...], tuple[FloatArray, FloatArray, FloatArray, FloatArray]] = {}
 
 
 def _laguerre_gamma2_nodes(order: int) -> tuple[FloatArray, FloatArray]:
@@ -43,9 +69,336 @@ def _laguerre_gamma2_nodes(order: int) -> tuple[FloatArray, FloatArray]:
         t_nodes, w_raw = laggauss(order)
         wts = w_raw * t_nodes
         wts /= np.sum(wts)
-        cached = (t_nodes, wts)
+        cached = (
+            np.ascontiguousarray(t_nodes, dtype=np.float64),
+            np.ascontiguousarray(wts, dtype=np.float64),
+        )
         _LAG_CACHE[order] = cached
     return cached
+
+
+@njit(cache=True, inline="always")
+def _einasto_proj_scalar_numba(
+    R: float,
+    r_s: float,
+    r_t: float,
+    alpha_e: float,
+    inv_alpha2: float,
+    r_t2: float,
+    gl_l_u2: FloatArray,
+    gl_l_2uwu: FloatArray,
+) -> float:
+    if R >= r_t:
+        return 0.0
+    r2 = R * R
+    diff = r_t2 - r2
+    l_max = math.sqrt(diff) if diff > 0.0 else 0.0
+    acc = 0.0
+    inv_rs = 1.0 / r_s
+    for q in range(gl_l_u2.shape[0]):
+        l_val = l_max * gl_l_u2[q]
+        r3 = math.sqrt(r2 + l_val * l_val)
+        if r3 < 1e-4:
+            r3 = 1e-4
+        rho = math.exp(-inv_alpha2 * ((r3 * inv_rs) ** alpha_e - 1.0))
+        acc += rho * gl_l_2uwu[q]
+    return 2.0 * l_max * acc
+
+
+@njit(cache=True)
+def _einasto_aperture_batch_numba(
+    r_lo_all: FloatArray,
+    r_hi_all: FloatArray,
+    n_science_rings: int,
+    r_s_arr: FloatArray,
+    r_t_arr: FloatArray,
+    alpha_e: float,
+    f_mis: float,
+    sigma_mis: float,
+    lag_t: FloatArray,
+    lag_w: FloatArray,
+    gl_l_u2: FloatArray,
+    gl_l_2uwu: FloatArray,
+    gl_r_nodes: FloatArray,
+    gl_r_wts: FloatArray,
+    az_sin2: FloatArray,
+    az_w_over_pi: FloatArray,
+) -> tuple[FloatArray, FloatArray, FloatArray, FloatArray]:
+    n_k = r_s_arr.shape[0]
+    n_tot = r_lo_all.shape[0]
+    n_ap = n_tot - n_science_rings
+    sig_mix_out = np.empty((n_k, n_science_rings), dtype=np.float64)
+    sig_cen_out = np.empty((n_k, n_science_rings), dtype=np.float64)
+    sig_mis_out = np.empty((n_k, n_science_rings), dtype=np.float64)
+    frac_in_out = np.empty(n_k, dtype=np.float64)
+
+    inv_alpha2 = 2.0 / alpha_e
+    do_mis = (f_mis > 1e-5) and (sigma_mis > 1e-4)
+    one_m_fmis = 1.0 - f_mis
+    n_lag = lag_t.shape[0]
+    n_az = az_sin2.shape[0]
+    n_gl_r = gl_r_nodes.shape[0]
+    n_gl_l = gl_l_u2.shape[0]
+
+    for j in range(n_k):
+        r_s = r_s_arr[j]
+        r_t = r_t_arr[j]
+        r_t2 = r_t * r_t
+        inv_rs = 1.0 / r_s
+
+        # 3D normalization integral
+        norm_acc = 0.0
+        for q in range(n_gl_l):
+            r_val = r_t * gl_l_u2[q]
+            r_cl = r_val if r_val > 1e-4 else 1e-4
+            rho = math.exp(-inv_alpha2 * ((r_cl * inv_rs) ** alpha_e - 1.0))
+            norm_acc += (r_val * r_val) * rho * r_t * gl_l_2uwu[q]
+        norm3d = 4.0 * math.pi * norm_acc
+        if norm3d < 1e-30:
+            norm3d = 1e-30
+        inv_norm3d = 1.0 / norm3d
+
+        int_in = 0.0
+        int_ap = 0.0
+
+        for k in range(n_tot):
+            r0 = r_lo_all[k]
+            r1 = r_hi_all[k]
+            r1_eff = r1 if r1 < r_t else r_t
+            s_cen = 0.0
+            if r1_eff > r0:
+                dr2 = r1 * r1 - r0 * r0
+                if dr2 < 1e-12:
+                    dr2 = 1e-12
+                half_sum = 0.5 * (r1_eff + r0)
+                half_diff = 0.5 * (r1_eff - r0)
+                inv_dr2 = 1.0 / dr2
+                c_acc = 0.0
+                for qr in range(n_gl_r):
+                    rm = half_sum + half_diff * gl_r_nodes[qr]
+                    wm = half_diff * gl_r_wts[qr] * 2.0 * rm * inv_dr2
+                    c_acc += wm * _einasto_proj_scalar_numba(
+                        rm, r_s, r_t, alpha_e, inv_alpha2, r_t2, gl_l_u2, gl_l_2uwu
+                    )
+                s_cen = c_acc * inv_norm3d
+
+            if not do_mis:
+                s_mis = s_cen
+                s_mix = s_cen
+            else:
+                prod_r = r0 * r1
+                r_mid = math.sqrt(prod_r) if prod_r > 1e-12 else 1e-6
+                rx = r_mid * inv_rs
+                m_acc = 0.0
+                for il in range(n_lag):
+                    r_mis_x = (lag_t[il] * sigma_mis) * inv_rs
+                    if r_mis_x == 0.0:
+                        s_az = (
+                            _einasto_proj_scalar_numba(
+                                rx * r_s, r_s, r_t, alpha_e, inv_alpha2, r_t2, gl_l_u2, gl_l_2uwu
+                            )
+                            * inv_norm3d
+                        )
+                    else:
+                        d_x = rx - r_mis_x
+                        d_x2 = d_x * d_x
+                        four_rr = 4.0 * rx * r_mis_x
+                        az_acc = 0.0
+                        for ia in range(n_az):
+                            ux = math.sqrt(d_x2 + four_rr * az_sin2[ia])
+                            az_acc += az_w_over_pi[ia] * _einasto_proj_scalar_numba(
+                                ux * r_s, r_s, r_t, alpha_e, inv_alpha2, r_t2, gl_l_u2, gl_l_2uwu
+                            )
+                        s_az = az_acc * inv_norm3d
+                    m_acc += lag_w[il] * s_az
+                s_mis = m_acc
+                s_mix = one_m_fmis * s_cen + f_mis * s_mis
+
+            if k < n_science_rings:
+                sig_mix_out[j, k] = s_mix
+                sig_cen_out[j, k] = s_cen
+                sig_mis_out[j, k] = s_mis
+            else:
+                ap_idx = k - n_science_rings
+                mass_k = s_mix * math.pi * (r1 * r1 - r0 * r0)
+                int_ap += mass_k
+                if ap_idx < 4:
+                    int_in += mass_k
+
+        if n_ap > 0:
+            ap_norm = int_ap if int_ap > 1e-12 else 1e-12
+            inv_ap = 1.0 / ap_norm
+            for k in range(n_science_rings):
+                sig_mix_out[j, k] *= inv_ap
+                sig_cen_out[j, k] *= inv_ap
+                sig_mis_out[j, k] *= inv_ap
+            frac_in_out[j] = int_in * inv_ap
+        else:
+            frac_in_out[j] = 0.0
+
+    return sig_mix_out, sig_cen_out, sig_mis_out, frac_in_out
+
+
+def _einasto_aperture_batch_numpy(
+    r_lo_all: FloatArray,
+    r_hi_all: FloatArray,
+    n_science_rings: int,
+    r_s_arr: FloatArray,
+    r_t_arr: FloatArray,
+    alpha_e: float,
+    f_mis: float,
+    sigma_mis: float,
+    lag_t: FloatArray,
+    lag_w: FloatArray,
+) -> tuple[FloatArray, FloatArray, FloatArray, FloatArray]:
+    """Pure-NumPy vectorized fallback matching ``_einasto_aperture_batch_numba``."""
+    n_k = len(r_s_arr)
+    n_tot = len(r_lo_all)
+    n_ap = n_tot - n_science_rings
+    sig_mix_out = np.zeros((n_k, n_science_rings), dtype=np.float64)
+    sig_cen_out = np.zeros((n_k, n_science_rings), dtype=np.float64)
+    sig_mis_out = np.zeros((n_k, n_science_rings), dtype=np.float64)
+    frac_in_out = np.zeros(n_k, dtype=np.float64)
+
+    do_mis = (f_mis > 1e-5) and (sigma_mis > 1e-4)
+    r_mid_all = np.sqrt(np.maximum(r_lo_all * r_hi_all, 1e-12))
+
+    for j in range(n_k):
+        r_s = float(r_s_arr[j])
+        r_t = float(r_t_arr[j])
+        norm3d = max(einasto_3d_norm(r_s, r_t, alpha_e), 1e-30)
+
+        r1_eff = np.minimum(r_hi_all, r_t)
+        valid = r1_eff > r_lo_all
+        sig_cen = np.zeros(n_tot, dtype=np.float64)
+        if np.any(valid):
+            r0_v = r_lo_all[valid]
+            r1_v = r_hi_all[valid]
+            r1e_v = r1_eff[valid]
+            rm = 0.5 * (r1e_v + r0_v)[:, None] + 0.5 * (r1e_v - r0_v)[:, None] * _GL_R_NODES[None, :]
+            wm = (
+                0.5
+                * (r1e_v - r0_v)[:, None]
+                * _GL_R_WTS[None, :]
+                * 2.0
+                * rm
+                / np.maximum(r1_v ** 2 - r0_v ** 2, 1e-12)[:, None]
+            )
+            proj = einasto_proj_point(rm.ravel(), r_s, r_t, alpha_e).reshape(rm.shape)
+            sig_cen[valid] = np.sum(wm * proj, axis=1) / norm3d
+
+        if not do_mis:
+            sig_mis = sig_cen
+            sig_mix = sig_cen
+        else:
+            rx = r_mid_all / r_s
+            r_mis_x = (lag_t * sigma_mis) / r_s
+            ux = np.sqrt(
+                (rx[:, None, None] - r_mis_x[None, :, None]) ** 2
+                + 4.0 * rx[:, None, None] * r_mis_x[None, :, None] * _AZ_SIN2_14[None, None, :]
+            )
+            proj_mis = einasto_proj_point((ux * r_s).ravel(), r_s, r_t, alpha_e).reshape(ux.shape) / norm3d
+            sig_mis = np.sum(lag_w[None, :] * np.sum(proj_mis * _AZ_W_OVER_PI_14[None, None, :], axis=2), axis=1)
+            sig_mix = (1.0 - f_mis) * sig_cen + f_mis * sig_mis
+
+        if n_ap > 0:
+            mass_all = sig_mix[n_science_rings:] * math.pi * (
+                r_hi_all[n_science_rings:] ** 2 - r_lo_all[n_science_rings:] ** 2
+            )
+            int_in = float(np.sum(mass_all[:4]))
+            int_ap = max(float(np.sum(mass_all)), 1e-12)
+            sig_mix_out[j] = sig_mix[:n_science_rings] / int_ap
+            sig_cen_out[j] = sig_cen[:n_science_rings] / int_ap
+            sig_mis_out[j] = sig_mis[:n_science_rings] / int_ap
+            frac_in_out[j] = int_in / int_ap
+        else:
+            sig_mix_out[j] = sig_mix[:n_science_rings]
+            sig_cen_out[j] = sig_cen[:n_science_rings]
+            sig_mis_out[j] = sig_mis[:n_science_rings]
+
+    return sig_mix_out, sig_cen_out, sig_mis_out, frac_in_out
+
+
+def einasto_aperture_normalized_profile_batch(
+    r_lo: FloatArray,
+    r_hi: FloatArray,
+    R_lam_hiMpc: float,
+    r_in_hiMpc: float,
+    r_s_arr: FloatArray,
+    r_t_arr: FloatArray,
+    alpha_e: float,
+    f_mis: float,
+    sigma_mis: float,
+    *,
+    laguerre_order: int = 4,
+    use_numba: bool = True,
+) -> tuple[FloatArray, FloatArray, FloatArray, FloatArray]:
+    """Batched mis-centered truncated Einasto profile normalized to unit integral inside R <= R_lambda."""
+    r_lo_c = np.ascontiguousarray(r_lo, dtype=np.float64)
+    r_hi_c = np.ascontiguousarray(r_hi, dtype=np.float64)
+    r_s_c = np.ascontiguousarray(r_s_arr, dtype=np.float64)
+    r_t_c = np.ascontiguousarray(r_t_arr, dtype=np.float64)
+    key = (
+        r_lo_c.tobytes(),
+        r_hi_c.tobytes(),
+        float(R_lam_hiMpc),
+        float(r_in_hiMpc),
+        r_s_c.tobytes(),
+        r_t_c.tobytes(),
+        float(alpha_e),
+        float(f_mis),
+        float(sigma_mis),
+        int(laguerre_order),
+        bool(use_numba and _HAS_NUMBA),
+    )
+    cached = _EINASTO_BATCH_CACHE.get(key)
+    if cached is not None:
+        return cached
+
+    r_split = min(float(r_in_hiMpc), float(R_lam_hiMpc) * 0.95)
+    r_in_e = np.linspace(1e-3, r_split, 5)
+    r_out_e = np.linspace(r_split, float(R_lam_hiMpc), 7)
+    r_all_e = np.concatenate([r_in_e[:-1], r_out_e])
+    r_lo_all = np.ascontiguousarray(np.concatenate([r_lo_c, r_all_e[:-1]]), dtype=np.float64)
+    r_hi_all = np.ascontiguousarray(np.concatenate([r_hi_c, r_all_e[1:]]), dtype=np.float64)
+    lag_t, lag_w = _laguerre_gamma2_nodes(laguerre_order)
+
+    if use_numba and _HAS_NUMBA:
+        res = _einasto_aperture_batch_numba(
+            r_lo_all,
+            r_hi_all,
+            len(r_lo_c),
+            r_s_c,
+            r_t_c,
+            float(alpha_e),
+            float(f_mis),
+            float(sigma_mis),
+            lag_t,
+            lag_w,
+            _GL_L_U2,
+            _GL_L_2UWU,
+            _GL_R_NODES,
+            _GL_R_WTS,
+            _AZ_SIN2_14,
+            _AZ_W_OVER_PI_14,
+        )
+    else:
+        res = _einasto_aperture_batch_numpy(
+            r_lo_all,
+            r_hi_all,
+            len(r_lo_c),
+            r_s_c,
+            r_t_c,
+            float(alpha_e),
+            float(f_mis),
+            float(sigma_mis),
+            lag_t,
+            lag_w,
+        )
+    if len(_EINASTO_BATCH_CACHE) > 512:
+        _EINASTO_BATCH_CACHE.clear()
+    _EINASTO_BATCH_CACHE[key] = res
+    return res
 
 
 def einasto_proj_point(R_vals: FloatArray, r_s: float, r_t: float, alpha_e: float) -> FloatArray:
@@ -88,33 +441,44 @@ def einasto_annular_profile(
     laguerre_order: int = 4,
 ) -> tuple[FloatArray, FloatArray, FloatArray]:
     """Unit-normalized annular-averaged mis-centered truncated Einasto surface density [h^2 Mpc^-2]."""
-    norm3d = max(einasto_3d_norm(r_s, r_t, alpha_e), 1e-30)
-    n_b = len(r_lo)
-    sig_cen = np.zeros(n_b, dtype=np.float64)
-    for k in range(n_b):
-        r0 = float(r_lo[k])
-        r1 = float(r_hi[k])
-        r1_eff = min(r1, float(r_t))
-        if r1_eff <= r0:
-            continue
-        rm = 0.5 * (r1_eff + r0) + 0.5 * (r1_eff - r0) * _GL_R_NODES
-        wm = 0.5 * (r1_eff - r0) * _GL_R_WTS * 2.0 * rm / max(r1 ** 2 - r0 ** 2, 1e-12)
-        sig_cen[k] = float(np.sum(wm * einasto_proj_point(rm, r_s, r_t, alpha_e))) / norm3d
-
-    if f_mis <= 1e-5 or sigma_mis <= 1e-4:
-        return sig_cen, sig_cen, sig_cen
-
-    r_mid = np.sqrt(np.maximum(r_lo * r_hi, 1e-12))
-
-    def _fn_x(x_in: FloatArray) -> FloatArray:
-        return einasto_proj_point(np.asarray(x_in, dtype=np.float64) * float(r_s), float(r_s), float(r_t), float(alpha_e)) / norm3d
-
+    r_lo_c = np.ascontiguousarray(r_lo, dtype=np.float64)
+    r_hi_c = np.ascontiguousarray(r_hi, dtype=np.float64)
+    r_s_a = np.array([float(r_s)], dtype=np.float64)
+    r_t_a = np.array([float(r_t)], dtype=np.float64)
     lag_t, lag_w = _laguerre_gamma2_nodes(laguerre_order)
-    sig_mis = np.zeros(n_b, dtype=np.float64)
-    for t_val, wt in zip(lag_t, lag_w, strict=True):
-        sig_mis += wt * miscentered_sigma(_fn_x, r_mid / float(r_s), (float(t_val) * float(sigma_mis)) / float(r_s), n_nodes=14)
-    sig_mix = (1.0 - float(f_mis)) * sig_cen + float(f_mis) * sig_mis
-    return sig_mix, sig_cen, sig_mis
+    if _HAS_NUMBA:
+        sig_mix, sig_cen, sig_mis, _ = _einasto_aperture_batch_numba(
+            r_lo_c,
+            r_hi_c,
+            len(r_lo_c),
+            r_s_a,
+            r_t_a,
+            float(alpha_e),
+            float(f_mis),
+            float(sigma_mis),
+            lag_t,
+            lag_w,
+            _GL_L_U2,
+            _GL_L_2UWU,
+            _GL_R_NODES,
+            _GL_R_WTS,
+            _AZ_SIN2_14,
+            _AZ_W_OVER_PI_14,
+        )
+    else:
+        sig_mix, sig_cen, sig_mis, _ = _einasto_aperture_batch_numpy(
+            r_lo_c,
+            r_hi_c,
+            len(r_lo_c),
+            r_s_a,
+            r_t_a,
+            float(alpha_e),
+            float(f_mis),
+            float(sigma_mis),
+            lag_t,
+            lag_w,
+        )
+    return sig_mix[0], sig_cen[0], sig_mis[0]
 
 
 def einasto_aperture_normalized_profile(
@@ -131,20 +495,19 @@ def einasto_aperture_normalized_profile(
     laguerre_order: int = 4,
 ) -> tuple[FloatArray, FloatArray, FloatArray, float]:
     """Mis-centered truncated Einasto profile normalized to unit integral inside R <= R_lambda."""
-    sig_bins, sig_cen_b, sig_mis_b = einasto_annular_profile(
-        r_lo, r_hi, r_s, r_t, alpha_e, f_mis, sigma_mis, laguerre_order=laguerre_order
+    sig_mix, sig_cen, sig_mis, frac_in = einasto_aperture_normalized_profile_batch(
+        r_lo,
+        r_hi,
+        R_lam_hiMpc,
+        r_in_hiMpc,
+        np.array([float(r_s)], dtype=np.float64),
+        np.array([float(r_t)], dtype=np.float64),
+        alpha_e,
+        f_mis,
+        sigma_mis,
+        laguerre_order=laguerre_order,
     )
-    r_split = min(float(r_in_hiMpc), float(R_lam_hiMpc) * 0.95)
-    r_in_e = np.linspace(1e-3, r_split, 5)
-    r_out_e = np.linspace(r_split, float(R_lam_hiMpc), 7)
-    r_all_e = np.concatenate([r_in_e[:-1], r_out_e])
-    sig_all, _, _ = einasto_annular_profile(
-        r_all_e[:-1], r_all_e[1:], r_s, r_t, alpha_e, f_mis, sigma_mis, laguerre_order=laguerre_order
-    )
-    mass_all = sig_all * math.pi * (r_all_e[1:] ** 2 - r_all_e[:-1] ** 2)
-    int_in = float(np.sum(mass_all[:4]))
-    int_ap = max(float(np.sum(mass_all)), 1e-12)
-    return sig_bins / int_ap, sig_cen_b / int_ap, sig_mis_b / int_ap, int_in / int_ap
+    return sig_mix[0], sig_cen[0], sig_mis[0], float(frac_in[0])
 
 
 @timed
@@ -422,9 +785,9 @@ def build_slice_context(
 
 
 @timed
-def eval_radial_profile(
+def eval_radial_profile_batch(
     b: dict[str, Any],
-    lam_1h: float,
+    lam_1h_vals: FloatArray,
     prof_p: dict[str, float],
     bh_spline: CubicSpline,
     params: SelectionModelParams,
@@ -434,8 +797,9 @@ def eval_radial_profile(
     n_color_bands: int = 4,
     Delta_s_widths: FloatArray | None = None,
     use_rho_scaling: bool = True,
-) -> tuple[FloatArray, FloatArray, FloatArray, FloatArray, FloatArray, float, float]:
-    """Evaluate 1-halo + 2-halo radial richness profile and Schur-conditioned covariance."""
+    compute_cov: bool = True,
+) -> tuple[FloatArray, FloatArray, FloatArray, FloatArray, FloatArray, FloatArray, float]:
+    """Batched 1-halo + 2-halo radial richness profile and optional Schur covariance across ``lam_1h_vals``."""
     ds_widths = (
         np.array([2.20, 1.65, 1.65, 6.06], dtype=np.float64)
         if Delta_s_widths is None
@@ -445,17 +809,19 @@ def eval_radial_profile(
     cov_p = params.covariance
     bounds = params.domain_bounds
 
-    l1 = max(float(lam_1h), 1.0)
-    bh_rel = max(float(bh_spline(math.log(l1))), 0.25)
+    lam_1h_raw = np.atleast_1d(np.asarray(lam_1h_vals, dtype=np.float64))
+    n_k = len(lam_1h_raw)
+    l1 = np.maximum(lam_1h_raw, 1.0)
+    bh_rel = np.maximum(np.asarray(bh_spline(np.log(l1)), dtype=np.float64), 0.25)
     a2h = prof_p["A2h_20"] * bh_rel
 
-    scale_m = (l1 / 20.0) ** prof_p["beta_r_s"]
-    r_s = prof_p["r_s_lambda20_hiMpc"] * scale_m
-    r_t = prof_p["r_t_lambda20_hiMpc"] * ((l1 / 20.0) ** (1.0 / 3.0))
-    alpha_e = prof_p["alpha_einasto"]
-    f_mis = prof_p["f_mis"]
-    sigma_mis = prof_p["tau_mis"] * b["rlam_med"]
+    r_s_arr = prof_p["r_s_lambda20_hiMpc"] * ((l1 / 20.0) ** prof_p["beta_r_s"])
+    r_t_arr = prof_p["r_t_lambda20_hiMpc"] * ((l1 / 20.0) ** (1.0 / 3.0))
+    alpha_e = float(prof_p["alpha_einasto"])
+    f_mis = float(prof_p["f_mis"])
+    sigma_mis = float(prof_p["tau_mis"]) * float(b["rlam_med"])
 
+    # Hoisted lam_1h-invariant quantities
     probs_all, pi_1h_band = color_1h_bands_from_logits(
         prof_p["logit_f_blue_mid"],
         prof_p["logit_f_red_mid"],
@@ -463,13 +829,14 @@ def eval_radial_profile(
         ds_widths,
     )
     f_rs_1h = float(np.sum(probs_all[:3]))
-    sig_1h_r, sig_cen_r, sig_mis_r, frac_in_disc = einasto_aperture_normalized_profile(
+
+    sig_1h_r, sig_cen_r, sig_mis_r, frac_in_disc = einasto_aperture_normalized_profile_batch(
         b["r_lo"],
         b["r_hi"],
         b["rlam_med"],
         b["r_in_med"],
-        r_s,
-        r_t,
+        r_s_arr,
+        r_t_arr,
         alpha_e,
         f_mis,
         sigma_mis,
@@ -485,102 +852,169 @@ def eval_radial_profile(
     pmem_ds, pmem_dw = pmem_color_quadrature(params.quadrature.gl_order_pmem)
     g_ds = np.exp(-0.5 * (pmem_ds / sig_s) ** 2) / (math.sqrt(2.0 * math.pi) * sig_s)
     g_ds_n = g_ds / max(float(np.sum(g_ds * pmem_dw)), 1e-6)
+    g_ds_dw = g_ds_n * pmem_dw
     n_bg_ds = b["n_bg_ds"]
     bg_mid = 0.5 * (n_bg_ds[1] + n_bg_ds[2])
     bg_grid = np.where(pmem_ds <= 1.10, n_bg_ds[0], bg_mid)
 
-    sig_in_eff = 2.0 * frac_in_disc / max(math.pi * b["r_in_med"] ** 2, 1e-6)
-    sig_in_all = np.concatenate([[sig_in_eff], sig_1h_r[:n_aperture_annuli]])
+    r_in_med = float(b["r_in_med"])
+    area_med = b["area_med"]
+    sig_in_eff = 2.0 * frac_in_disc / max(math.pi * r_in_med ** 2, 1e-6)
+    sig_in_all = np.concatenate([sig_in_eff[:, None], sig_1h_r[:, :n_aperture_annuli]], axis=1)
     mass_in_all = np.maximum(
-        np.concatenate([[frac_in_disc], sig_1h_r[:n_aperture_annuli] * b["area_med"][:n_aperture_annuli]]), 0.0
+        np.concatenate(
+            [frac_in_disc[:, None], sig_1h_r[:, :n_aperture_annuli] * area_med[None, :n_aperture_annuli]],
+            axis=1,
+        ),
+        0.0,
     )
-    u_2d = b["lob_mean"] * sig_in_all[:, None] * g_ds_n[None, :]
-    p_2d = u_2d / np.maximum(u_2d + bg_grid[None, :], 1e-12)
-    wt_2d = mass_in_all[:, None] * (g_ds_n * pmem_dw)[None, :]
-    f_pmem_sat = float(np.sum(wt_2d * p_2d) / max(float(np.sum(wt_2d)), 1e-12))
-    n_sat_ap = max(l1 - 1.0, 0.2) / max(f_pmem_sat, bounds.f_pmem_sat_min)
+    u_3d = float(b["lob_mean"]) * sig_in_all[:, :, None] * g_ds_n[None, None, :]
+    p_3d = u_3d / np.maximum(u_3d + bg_grid[None, None, :], 1e-12)
+    wt_3d = mass_in_all[:, :, None] * g_ds_dw[None, None, :]
+    f_pmem_sat = np.sum(wt_3d * p_3d, axis=(1, 2)) / np.maximum(np.sum(wt_3d, axis=(1, 2)), 1e-12)
+    n_sat_ap = np.maximum(l1 - 1.0, 0.2) / np.maximum(f_pmem_sat, bounds.f_pmem_sat_min)
+
     sm = max(sigma_mis, 1e-3)
-
-    def _gam2_cdf(rv: FloatArray | float) -> FloatArray | float:
-        t = rv / sm
-        return 1.0 - (1.0 + t) * np.exp(-t)
-
-    bcg_in_disc = (1.0 - f_mis) + f_mis * float(_gam2_cdf(b["r_in_med"]))
-    bcg_ring_prob = np.maximum(_gam2_cdf(b["r_hi"]) - _gam2_cdf(b["r_lo"]), 0.0)
-    bcg_ring_sig = bcg_ring_prob / np.maximum(b["area_med"], 1e-6)
+    t_in = r_in_med / sm
+    bcg_in_disc = (1.0 - f_mis) + f_mis * (1.0 - (1.0 + t_in) * math.exp(-t_in))
+    t_hi = b["r_hi"] / sm
+    t_lo = b["r_lo"] / sm
+    bcg_ring_prob = np.maximum(
+        (1.0 - (1.0 + t_hi) * np.exp(-t_hi)) - (1.0 - (1.0 + t_lo) * np.exp(-t_lo)),
+        0.0,
+    )
+    bcg_ring_sig = bcg_ring_prob / np.maximum(area_med, 1e-6)
     pi_bcg = np.array([1.0 / float(ds_widths[0]), 0.0, 0.0, 0.0], dtype=np.float64)
+    bcg_term_cell = (bcg_ring_sig[:, None] * pi_bcg[None, :]).reshape(n_cell)
 
-    n_1h_cen = (n_sat_ap * sig_cen_r[:, None] * pi_1h_band[None, :]).reshape(n_cell)
+    n_1h_cen = (n_sat_ap[:, None, None] * sig_cen_r[:, :, None] * pi_1h_band[None, None, :]).reshape(n_k, n_cell)
     n_1h_mis = (
-        n_sat_ap * sig_mis_r[:, None] * pi_1h_band[None, :] + bcg_ring_sig[:, None] * pi_bcg[None, :]
-    ).reshape(n_cell)
+        (n_sat_ap[:, None, None] * sig_mis_r[:, :, None] * pi_1h_band[None, None, :]).reshape(n_k, n_cell)
+        + bcg_term_cell[None, :]
+    )
     n_1h = (1.0 - f_mis) * n_1h_cen + f_mis * n_1h_mis
 
     w_perc = outer_percolation_window(b["x_mid"], b["lob_mean"], prof_p["p_perc"], params.percolation)
-    sig_lss_r = float(a2h) * b["wp_mid"] * w_perc
-    n_lss_base = (sig_lss_r[:, None] * b["pi_base"][None, :]).reshape(n_cell)
-    n_lss_in = float(np.sum(n_lss_base.reshape(n_rings, n_color_bands)[0, :3] * ds_widths[:3])) * (
-        math.pi * b["r_in_med"] ** 2
-    )
+    lss_unit_r = b["wp_mid"] * w_perc
+    lss_unit_cell = (lss_unit_r[:, None] * b["pi_base"][None, :]).reshape(n_cell)
+    lss_unit_in = float(
+        np.sum(lss_unit_cell.reshape(n_rings, n_color_bands)[0, :3] * ds_widths[:3])
+    ) * (math.pi * r_in_med ** 2)
+    n_lss_base = a2h[:, None] * lss_unit_cell[None, :]
+    n_lss_in = a2h * lss_unit_in
 
-    if float(lam_1h) < 1.0:
-        base_tot = n_lss_base + max(float(lam_1h), 0.0) * n_1h
-    else:
-        base_tot = n_1h + n_lss_base
+    scale_1h = np.where(lam_1h_raw < 1.0, np.maximum(lam_1h_raw, 0.0), 1.0)
+    base_tot = n_lss_base + scale_1h[:, None] * n_1h
     in02_base = bcg_in_disc + n_sat_ap * frac_in_disc * f_rs_1h + n_lss_in
 
-    cell_vol_2d = (b["area_med"][:, None] * ds_widths[None, :]).reshape(n_rings, n_color_bands)
+    cell_vol_2d = (area_med[:, None] * ds_widths[None, :]).reshape(n_rings, n_color_bands)
     cell_vol = cell_vol_2d.reshape(n_cell)
 
-    dn_mis = n_1h_mis - n_1h_cen
-    cov_mis = (f_mis * (1.0 - f_mis) + cov_p.cov_miscentering_extra_frac * f_mis) * np.outer(dn_mis, dn_mis)
-    cov_pois = np.diag(np.maximum(n_1h, 0.0) / np.maximum(cell_vol, 1e-6) + (prof_p["sigma_profile_shape"] * n_1h) ** 2)
-    c1 = 0.5 * ((cov_pois + cov_mis) + (cov_pois + cov_mis).T)
-
-    rho_scale = 1.0
-    if use_rho_scaling:
-        rho_2h = float(np.clip((b["lob_mean"] - l1) / max(b["lam_rnd"], 0.3), 0.4, 3.0))
-        rho_scale = rho_2h ** cov_p.cov_offdiag_scale
-
-    f_env = b["f_env_clust"]
-    c_diff = np.maximum(b["C_rnd_tot"] - b["C_rnd_ab"], 0.0)
-    c_diff = 0.5 * (c_diff + c_diff.T)
-    c_2h = (
-        c_diff
-        + np.diag(np.maximum(n_lss_base, 0.0) / np.maximum(cell_vol, 1e-6))
-        + (f_env * rho_scale) * b["C_rnd_ab_det"]
-    )
-    c_2h = 0.5 * (c_2h + c_2h.T)
-
     c0_diff = b["c0_rnd_tot"] - b["c0_rnd_ab"]
-    c0 = c0_diff + (f_env * rho_scale) * b["c0_rnd_ab_det"]
-    var_l2 = max(b["var_rnd_tot"] - b["var_rnd_ab"], 1e-6) + (f_env * rho_scale) * max(b["var_rnd_ab_det"], 0.0)
-    var_l2 = max(var_l2, 0.25)
-
-    ev, vec = np.linalg.eigh(c_2h)
-    ev_min_raw = max(float(ev.min()), 1e-6 * max(float(ev.max()), 1.0))
-    ev_clip = np.maximum(ev, 1e-6 * max(float(ev.max()), 1.0))
-    c_2h_pd = (vec * ev_clip) @ vec.T
-
-    quad = float(c0 @ ((vec * (1.0 / ev_clip)) @ (vec.T @ c0)))
-    if quad > cov_p.schur_quad_max * var_l2:
-        c0 = c0 * math.sqrt(cov_p.schur_quad_max * var_l2 / quad)
-
-    c_2h_schur = c_2h_pd - cov_p.schur_damping * np.outer(c0, c0) / var_l2
-    c_2h_schur = 0.5 * (c_2h_schur + c_2h_schur.T)
-    ev_s, vec_s = np.linalg.eigh(c_2h_schur)
-    ev_floor = max(cov_p.schur_eig_min * ev_min_raw, 1e-6 * max(float(ev_s.max()), 1.0))
-    if float(ev_s.min()) < ev_floor:
-        c_2h_schur = (vec_s * np.maximum(ev_s, ev_floor)) @ vec_s.T
-        c_2h_schur = 0.5 * (c_2h_schur + c_2h_schur.T)
-
     c0_host = c0_diff + b["f_env"] * b["c0_rnd_ab"]
     var_l2_host = max(b["var_rnd_tot"] - b["var_rnd_ab"], 1e-6) + b["f_env"] * max(b["var_rnd_ab"], 0.0)
     sel_core_r = np.maximum((c0_host / max(var_l2_host, 0.25)).reshape(n_rings, n_color_bands)[:, 0], 0.0) * w_perc
     sel_sep = (sel_core_r[:, None] * b["pi_base"][None, :]).reshape(n_cell)
-    raw_in_int = float(np.sum(sel_sep.reshape(n_rings, n_color_bands)[:n_aperture_annuli, :3] * cell_vol_2d[:n_aperture_annuli, :3]))
-    f_disc_in = min((b["r_in_med"] / max(b["rlam_med"], 0.3)) ** 2, 0.5)
+    raw_in_int = float(
+        np.sum(sel_sep.reshape(n_rings, n_color_bands)[:n_aperture_annuli, :3] * cell_vol_2d[:n_aperture_annuli, :3])
+    )
+    f_disc_in = min((r_in_med / max(float(b["rlam_med"]), 0.3)) ** 2, 0.5)
     sel_unit = sel_sep / max(raw_in_int, 1e-6)
+    sel_unit_k = np.broadcast_to(sel_unit[None, :], (n_k, n_cell)).copy()
 
-    c_tot = 0.5 * ((c1 + c_2h_schur) + (c1 + c_2h_schur).T)
-    return base_tot, c1, c_2h_schur, c_tot, sel_unit, in02_base, f_disc_in
+    if not compute_cov:
+        empty_cov = np.empty((0, 0, 0), dtype=np.float64)
+        return base_tot, empty_cov, empty_cov, empty_cov, sel_unit_k, in02_base, f_disc_in
+
+    c_diff = np.maximum(b["C_rnd_tot"] - b["C_rnd_ab"], 0.0)
+    c_diff = 0.5 * (c_diff + c_diff.T)
+    f_env = float(b["f_env_clust"])
+    c_ab_det = b["C_rnd_ab_det"]
+    c0_ab_det = b["c0_rnd_ab_det"]
+    var_diff = max(float(b["var_rnd_tot"] - b["var_rnd_ab"]), 1e-6)
+    var_ab_det = max(float(b["var_rnd_ab_det"]), 0.0)
+    inv_cell_vol = 1.0 / np.maximum(cell_vol, 1e-6)
+    mis_prefac = f_mis * (1.0 - f_mis) + cov_p.cov_miscentering_extra_frac * f_mis
+    sig_shape_sq = float(prof_p["sigma_profile_shape"]) ** 2
+
+    c1_k = np.empty((n_k, n_cell, n_cell), dtype=np.float64)
+    c2h_k = np.empty((n_k, n_cell, n_cell), dtype=np.float64)
+    ctot_k = np.empty((n_k, n_cell, n_cell), dtype=np.float64)
+
+    for j in range(n_k):
+        n1_j = n_1h[j]
+        dn_mis = n_1h_mis[j] - n_1h_cen[j]
+        cov_mis = mis_prefac * np.outer(dn_mis, dn_mis)
+        cov_pois = np.diag(np.maximum(n1_j, 0.0) * inv_cell_vol + sig_shape_sq * (n1_j ** 2))
+        c1 = 0.5 * ((cov_pois + cov_mis) + (cov_pois + cov_mis).T)
+
+        rho_scale = 1.0
+        if use_rho_scaling:
+            rho_2h = float(np.clip((float(b["lob_mean"]) - float(l1[j])) / max(float(b["lam_rnd"]), 0.3), 0.4, 3.0))
+            rho_scale = rho_2h ** cov_p.cov_offdiag_scale
+
+        env_sc = f_env * rho_scale
+        c_2h = c_diff + np.diag(np.maximum(n_lss_base[j], 0.0) * inv_cell_vol) + env_sc * c_ab_det
+        c_2h = 0.5 * (c_2h + c_2h.T)
+
+        c0 = c0_diff + env_sc * c0_ab_det
+        var_l2 = max(var_diff + env_sc * var_ab_det, 0.25)
+
+        ev, vec = np.linalg.eigh(c_2h)
+        ev_max = max(float(ev.max()), 1.0)
+        ev_min_raw = max(float(ev.min()), 1e-6 * ev_max)
+        ev_clip = np.maximum(ev, 1e-6 * ev_max)
+        c_2h_pd = (vec * ev_clip) @ vec.T
+
+        quad = float(c0 @ ((vec * (1.0 / ev_clip)) @ (vec.T @ c0)))
+        if quad > cov_p.schur_quad_max * var_l2:
+            c0 = c0 * math.sqrt(cov_p.schur_quad_max * var_l2 / quad)
+
+        c_2h_schur = c_2h_pd - cov_p.schur_damping * np.outer(c0, c0) / var_l2
+        c_2h_schur = 0.5 * (c_2h_schur + c_2h_schur.T)
+        ev_s, vec_s = np.linalg.eigh(c_2h_schur)
+        ev_floor = max(cov_p.schur_eig_min * ev_min_raw, 1e-6 * max(float(ev_s.max()), 1.0))
+        if float(ev_s.min()) < ev_floor:
+            c_2h_schur = (vec_s * np.maximum(ev_s, ev_floor)) @ vec_s.T
+            c_2h_schur = 0.5 * (c_2h_schur + c_2h_schur.T)
+
+        c1_k[j] = c1
+        c2h_k[j] = c_2h_schur
+        ctot_k[j] = 0.5 * ((c1 + c_2h_schur) + (c1 + c_2h_schur).T)
+
+    return base_tot, c1_k, c2h_k, ctot_k, sel_unit_k, in02_base, f_disc_in
+
+
+@timed
+def eval_radial_profile(
+    b: dict[str, Any],
+    lam_1h: float,
+    prof_p: dict[str, float],
+    bh_spline: CubicSpline,
+    params: SelectionModelParams,
+    *,
+    n_rings: int = 11,
+    n_aperture_annuli: int = 5,
+    n_color_bands: int = 4,
+    Delta_s_widths: FloatArray | None = None,
+    use_rho_scaling: bool = True,
+    compute_cov: bool = True,
+) -> tuple[FloatArray, FloatArray, FloatArray, FloatArray, FloatArray, float, float]:
+    """Evaluate 1-halo + 2-halo radial richness profile and optional Schur-conditioned covariance."""
+    base_k, c1_k, c2h_k, ctot_k, sel_u_k, in02_k, f_disc_in = eval_radial_profile_batch(
+        b,
+        np.array([float(lam_1h)], dtype=np.float64),
+        prof_p,
+        bh_spline,
+        params,
+        n_rings=n_rings,
+        n_aperture_annuli=n_aperture_annuli,
+        n_color_bands=n_color_bands,
+        Delta_s_widths=Delta_s_widths,
+        use_rho_scaling=use_rho_scaling,
+        compute_cov=compute_cov,
+    )
+    if compute_cov:
+        return base_k[0], c1_k[0], c2h_k[0], ctot_k[0], sel_u_k[0], float(in02_k[0]), f_disc_in
+    empty = np.empty((0, 0), dtype=np.float64)
+    return base_k[0], empty, empty, empty, sel_u_k[0], float(in02_k[0]), f_disc_in

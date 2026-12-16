@@ -28,7 +28,7 @@ from redmapper_selfunc.kernels.aperture_window import (
 from redmapper_selfunc.kernels.limber_projection import build_blind_xi_predictor
 from redmapper_selfunc.richness_field.radial_richness_profile import (
     build_slice_context,
-    eval_radial_profile,
+    eval_radial_profile_batch,
 )
 from redmapper_selfunc.selection.sightline_kernel import (
     compute_frame_a_corr_1h_2h,
@@ -241,14 +241,32 @@ def fit_stacked_profile(
     m_rnd = float(prior_obs["m_rnd_l1_20"])
     m_rnd20 = float(prior_obs["m_rnd20"])
 
-    bin_q = [
-        [
-            (float(sl), float(sw), *gl_lambda_1h_nodes(float(sl), l1_lo=1.0, order=quad_p.gl_order_lambda_1h))
-            for sl, sw in zip(*bin_lob_quadrature(b["llo"], b["lhi"], order=quad_p.gl_order_lambda_ob_bin), strict=True)
-        ]
-        for b in bins
-    ]
-    bin_m = [gl_lambda_1h_nodes(float(b["lob_mean"]), l1_lo=1.0, order=quad_p.gl_order_lambda_1h) for b in bins]
+    n_bins = len(bins)
+    n_lob_q = quad_p.gl_order_lambda_ob_bin
+    n_l1_q = quad_p.gl_order_lambda_1h
+    bq_sl = np.empty((n_bins, n_lob_q), dtype=np.float64)
+    bq_sw = np.empty((n_bins, n_lob_q), dtype=np.float64)
+    bq_l1 = np.empty((n_bins, n_lob_q, n_l1_q), dtype=np.float64)
+    bq_dl1 = np.empty((n_bins, n_lob_q, n_l1_q), dtype=np.float64)
+    for bi, b in enumerate(bins):
+        sl_arr, sw_arr = bin_lob_quadrature(b["llo"], b["lhi"], order=n_lob_q)
+        bq_sl[bi] = sl_arr
+        bq_sw[bi] = sw_arr
+        for qi, sl_v in enumerate(sl_arr):
+            l1q, dl1q = gl_lambda_1h_nodes(float(sl_v), l1_lo=1.0, order=n_l1_q)
+            bq_l1[bi, qi] = l1q
+            bq_dl1[bi, qi] = dl1q
+    bq_sl_3d = bq_sl[:, :, None]
+    bq_sw_dl1 = bq_sw[:, :, None] * bq_dl1
+
+    bm_l1 = np.empty((n_bins, n_l1_q), dtype=np.float64)
+    bm_dl1 = np.empty((n_bins, n_l1_q), dtype=np.float64)
+    for bi, b in enumerate(bins):
+        l1m, dl1m = gl_lambda_1h_nodes(float(b["lob_mean"]), l1_lo=1.0, order=n_l1_q)
+        bm_l1[bi] = l1m
+        bm_dl1[bi] = dl1m
+    bm_lob_2d = lob_m_arr[:, None]
+    bin_m = [(bm_l1[bi], bm_dl1[bi]) for bi in range(n_bins)]
     bh_sp = ctx["bh_spline_l1h"]
 
     cf_stacks = [cho_factor(b["C_stack"], lower=True, check_finite=False) for b in bins]
@@ -293,34 +311,18 @@ def fit_stacked_profile(
         }
 
     def _profiled_counts(sch_p: dict[str, float], sel_p: dict[str, float]) -> tuple[float, dict[str, float], FloatArray]:
-        i_b = np.array(
-            [
-                max(
-                    sum(
-                        sw
-                        * float(
-                            np.sum(
-                                schechter_phi_1h(l1q, sch_p)
-                                * p_lob_given_l1h_calibration(
-                                    sl,
-                                    l1q,
-                                    sel_p,
-                                    params,
-                                    lam_rnd_fn=lam_rnd_fn,
-                                    dln_lrnd_fn=dln_lrnd_fn,
-                                    xi_bundle=xi_bundle,
-                                )
-                                * dl1q
-                            )
-                        )
-                        for sl, sw, l1q, dl1q in qp
-                    ),
-                    1e-30,
-                )
-                for qp in bin_q
-            ],
-            dtype=np.float64,
+        phi_3d = schechter_phi_1h(bq_l1, sch_p)
+        p_3d = p_lob_given_l1h_calibration(
+            bq_sl_3d,
+            bq_l1,
+            sel_p,
+            params,
+            lam_rnd_fn=lam_rnd_fn,
+            dln_lrnd_fn=dln_lrnd_fn,
+            xi_bundle=xi_bundle,
+            cache_tag=cache_tag,
         )
+        i_b = np.maximum(np.sum(phi_3d * p_3d * bq_sw_dl1, axis=(1, 2)), 1e-30)
         phi = n_tot / float(np.sum(i_b))
         n_pred = i_b * phi
         ll_cnt = float(np.sum(n_obs * np.log(n_pred / n_obs) - (n_pred - n_obs)))
@@ -341,23 +343,19 @@ def fit_stacked_profile(
             lo_k = max(1.0, min(0.15 * float(b["lob_mean"]), 0.60 * float(b["llo"])))
             hi_k = max(float(b["lob_mean"]), 1.05 * float(b["llo"]))
             k_l1 = np.geomspace(lo_k, hi_k, n_knots)
-            base_k = np.zeros((n_knots, n_cell), dtype=np.float64)
-            sel_u_k = np.zeros((n_knots, n_cell), dtype=np.float64)
-            in02_k = np.zeros(n_knots, dtype=np.float64)
-            fd = 0.0
-            for j, lv in enumerate(k_l1):
-                base_k[j], _, _, _, sel_u_k[j], in02_k[j], fd = eval_radial_profile(
-                    b,
-                    float(lv),
-                    prof_p,
-                    bh_sp,
-                    params,
-                    n_rings=n_rings,
-                    n_aperture_annuli=n_in,
-                    n_color_bands=n_dsb,
-                    Delta_s_widths=ds_widths,
-                    use_rho_scaling=False,
-                )
+            base_k, _, _, _, sel_u_k, in02_k, fd = eval_radial_profile_batch(
+                b,
+                k_l1,
+                prof_p,
+                bh_sp,
+                params,
+                n_rings=n_rings,
+                n_aperture_annuli=n_in,
+                n_color_bands=n_dsb,
+                Delta_s_widths=ds_widths,
+                use_rho_scaling=False,
+                compute_cov=False,
+            )
             k_aper, k_lss = compute_pmem_invariant_kernels(
                 b, prof_p["p_perc"], params, n_rings=n_rings, n_color_bands=n_dsb
             )
@@ -390,32 +388,40 @@ def fit_stacked_profile(
         stack_profiles: dict[str, dict[str, Any]] = {}
         inv_sig2 = 1.0 / (priors.sigma_bkg_stack ** 2)
 
-        for bi, (b, bm, (l1m, dl1m)) in enumerate(zip(bins, ms, bin_m, strict=True)):
-            wp = (
-                schechter_phi_1h(l1m, sch_full)
-                * p_lob_given_l1h_calibration(
-                    b["lob_mean"],
-                    l1m,
-                    sel_p,
-                    params,
-                    lam_rnd_fn=lam_rnd_fn,
-                    dln_lrnd_fn=dln_lrnd_fn,
-                    xi_bundle=xi_bundle,
-                )
-                * dl1m
-            )
-            wp /= max(float(np.sum(wp)), 1e-300)
-            k_l1 = bm["k_l1"]
-            _, _, _, mu2h_k = eval_sightline_kernel_params(
-                k_l1,
+        wp_all = (
+            schechter_phi_1h(bm_l1, sch_full)
+            * p_lob_given_l1h_calibration(
+                bm_lob_2d,
+                bm_l1,
                 sel_p,
                 params,
                 lam_rnd_fn=lam_rnd_fn,
                 dln_lrnd_fn=dln_lrnd_fn,
                 xi_bundle=xi_bundle,
-                use_calibration_floor=True,
-                return_det_mean=True,
+                cache_tag=cache_tag,
             )
+            * bm_dl1
+        )
+        wp_all /= np.maximum(np.sum(wp_all, axis=1, keepdims=True), 1e-300)
+
+        k_l1_all = np.stack([bm["k_l1"] for bm in ms], axis=0)
+        _, _, _, mu2h_all = eval_sightline_kernel_params(
+            k_l1_all,
+            sel_p,
+            params,
+            lam_rnd_fn=lam_rnd_fn,
+            dln_lrnd_fn=dln_lrnd_fn,
+            xi_bundle=xi_bundle,
+            use_calibration_floor=True,
+            return_det_mean=True,
+            cache_tag=cache_tag,
+        )
+
+        for bi, (b, bm) in enumerate(zip(bins, ms, strict=True)):
+            l1m = bm_l1[bi]
+            wp = wp_all[bi]
+            k_l1 = bm["k_l1"]
+            mu2h_k = mu2h_all[bi]
             exc_k = b["lob_mean"] - k_l1 - mu2h_k
             in_r = bm["f_disc_in"] / max(1.0 - bm["f_disc_in"], 0.5)
 

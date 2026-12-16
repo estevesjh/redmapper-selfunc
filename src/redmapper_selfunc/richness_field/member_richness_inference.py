@@ -32,7 +32,7 @@ from redmapper_selfunc.richness_field.radial_richness_profile import (
     build_slice_context,
     einasto_3d_norm,
     einasto_proj_point,
-    eval_radial_profile,
+    eval_radial_profile_batch,
 )
 from redmapper_selfunc.selection.percolation import percolation_survival
 from redmapper_selfunc.selection.sightline_kernel import (
@@ -61,6 +61,24 @@ from redmapper_selfunc.utils.timing import (
 
 FloatArray = NDArray[np.float64]
 IntArray = NDArray[np.int64]
+
+
+def _vectorized_inv_cdf(u: FloatArray | float, cdf: FloatArray, x: FloatArray) -> FloatArray:
+    """Vectorized row-wise inverse CDF matching ``[np.interp(u[i], cdf[i], x[i])]``."""
+    n_rows = cdf.shape[0]
+    u_arr = np.broadcast_to(np.asarray(u, dtype=np.float64), (n_rows,))
+    hi = np.argmax(cdf > u_arr[:, None], axis=1)
+    hi_safe = np.maximum(hi, 1)
+    lo = hi_safe - 1
+    rows = np.arange(n_rows)
+    c_lo = cdf[rows, lo]
+    c_hi = cdf[rows, hi_safe]
+    x_lo = x[rows, lo]
+    x_hi = x[rows, hi_safe]
+    dc = c_hi - c_lo
+    frac = np.where(dc > 0.0, (u_arr - c_lo) / np.where(dc > 0.0, dc, 1.0), 0.0)
+    out = x_lo + frac * (x_hi - x_lo)
+    return np.where(u_arr < cdf[:, 0], x[:, 0], np.where(u_arr >= cdf[:, -1], x[:, -1], out))
 
 
 def _fit_shifted_lognormal_offset_1d(x: FloatArray, a_min: float = 0.08) -> float:
@@ -266,15 +284,31 @@ def fit_forward_bridge(
     use_bins = [b for b in bin_records if b["llo"] >= min_llo]
     n_obs_all = np.array([b["N"] for b in bin_records], dtype=np.float64)
     n_tot = float(n_obs_all.sum())
-    bin_q = [
-        [
-            (float(sl), float(sw), *gl_lambda_1h_nodes(float(sl), l1_lo=bounds.lambda_1h_min, order=quad_p.gl_order_lambda_1h))
-            for sl, sw in zip(*bin_lob_quadrature(b["llo"], b["lhi"], order=quad_p.gl_order_lambda_ob_bin), strict=True)
-        ]
-        for b in bin_records
-    ]
+
+    n_all_bins = len(bin_records)
+    n_lob_q = quad_p.gl_order_lambda_ob_bin
+    n_l1_q = quad_p.gl_order_lambda_1h
+    bq_sl = np.empty((n_all_bins, n_lob_q), dtype=np.float64)
+    bq_sw = np.empty((n_all_bins, n_lob_q), dtype=np.float64)
+    bq_l1 = np.empty((n_all_bins, n_lob_q, n_l1_q), dtype=np.float64)
+    bq_dl1 = np.empty((n_all_bins, n_lob_q, n_l1_q), dtype=np.float64)
+    for bi, b in enumerate(bin_records):
+        sl_arr, sw_arr = bin_lob_quadrature(b["llo"], b["lhi"], order=n_lob_q)
+        bq_sl[bi] = sl_arr
+        bq_sw[bi] = sw_arr
+        for qi, sl_v in enumerate(sl_arr):
+            l1q, dl1q = gl_lambda_1h_nodes(float(sl_v), l1_lo=bounds.lambda_1h_min, order=n_l1_q)
+            bq_l1[bi, qi] = l1q
+            bq_dl1[bi, qi] = dl1q
+    bq_sl_3d = bq_sl[:, :, None]
+    bq_sw_dl1 = bq_sw[:, :, None] * bq_dl1
+
     p_tgt = [np.maximum(np.asarray(b["pdf_2comp"], dtype=np.float64), 1e-12) for b in use_bins]
     p_tgt = [pt / float(np.sum(pt * w_fg)) for pt in p_tgt]
+    p_tgt_arr = np.stack(p_tgt, axis=0) if p_tgt else np.empty((0, len(fg)), dtype=np.float64)
+    use_lob_2d = np.array([b["lob_mean"] for b in use_bins], dtype=np.float64)[:, None]
+    use_l1g = use_lob_2d * fg[None, :]
+    use_valid = use_l1g >= bounds.lambda_1h_min
     w_bins = np.sqrt(np.array([b["N"] for b in use_bins], dtype=np.float64))
     w_bins /= float(np.mean(w_bins))
     lam0_init = float(sch_init.get("lam0_low", 0.0))
@@ -294,43 +328,27 @@ def fit_forward_bridge(
                 "alpha_schechter": float(th[6]),
                 "lam0_low": lam0_init,
             }
-            loss = 0.0
-            for wb, b, pt in zip(w_bins, use_bins, p_tgt, strict=True):
-                l1g = b["lob_mean"] * fg
-                pm = np.where(
-                    l1g >= bounds.lambda_1h_min,
-                    schechter_phi_1h_tapered(l1g, sch_p, lambda_1h_min=bounds.lambda_1h_min)
-                    * p_lob_given_l1h_percolated(
-                        b["lob_mean"], l1g, sel_p, m_rnd, params, force_uncorrelated=True
-                    ),
-                    0.0,
-                )
-                pm /= max(float(np.sum(pm * w_fg)), 1e-300)
-                loss += mi.bridge_kl_weight * wb * float(
-                    np.sum(w_fg * np.where(pt > 1e-12, pt * np.log(pt / np.maximum(pm, 1e-12)), 0.0))
-                )
-            i_b = np.array(
-                [
-                    max(
-                        sum(
-                            sw
-                            * float(
-                                np.sum(
-                                    schechter_phi_1h_tapered(l1q, sch_p, lambda_1h_min=bounds.lambda_1h_min)
-                                    * p_lob_given_l1h_percolated(
-                                        sl, l1q, sel_p, m_rnd, params, force_uncorrelated=True
-                                    )
-                                    * dl1q
-                                )
-                            )
-                            for sl, sw, l1q, dl1q in qp
-                        ),
-                        1e-30,
-                    )
-                    for qp in bin_q
-                ],
-                dtype=np.float64,
+            pm_all = np.where(
+                use_valid,
+                schechter_phi_1h_tapered(use_l1g, sch_p, lambda_1h_min=bounds.lambda_1h_min)
+                * p_lob_given_l1h_percolated(
+                    use_lob_2d, use_l1g, sel_p, m_rnd, params, force_uncorrelated=True
+                ),
+                0.0,
             )
+            pm_all /= np.maximum(np.sum(pm_all * w_fg[None, :], axis=1, keepdims=True), 1e-300)
+            kl_all = np.sum(
+                w_fg[None, :]
+                * np.where(p_tgt_arr > 1e-12, p_tgt_arr * np.log(p_tgt_arr / np.maximum(pm_all, 1e-12)), 0.0),
+                axis=1,
+            )
+            loss = float(mi.bridge_kl_weight * np.sum(w_bins * kl_all))
+
+            phi_3d = schechter_phi_1h_tapered(bq_l1, sch_p, lambda_1h_min=bounds.lambda_1h_min)
+            p_3d = p_lob_given_l1h_percolated(
+                bq_sl_3d, bq_l1, sel_p, m_rnd, params, force_uncorrelated=True
+            )
+            i_b = np.maximum(np.sum(phi_3d * p_3d * bq_sw_dl1, axis=(1, 2)), 1e-30)
             phi = n_tot / float(np.sum(i_b))
             n_pred = i_b * phi
             ll_cnt = float(np.sum(n_obs_all * np.log(n_pred / n_obs_all) - (n_pred - n_obs_all)))
@@ -387,45 +405,43 @@ def fit_forward_bridge(
             "alpha_schechter": float(th[6]),
             "lam0_low": lam0_init,
         }
-        loss = 0.0
-        for wb, b, pt in zip(w_bins, use_bins, p_tgt, strict=True):
-            l1g = b["lob_mean"] * fg
-            pm = np.where(
-                l1g >= bounds.lambda_1h_min,
-                schechter_phi_1h_tapered(l1g, sch_p, lambda_1h_min=bounds.lambda_1h_min)
-                * p_lob_given_l1h_percolated(
-                    b["lob_mean"], l1g, sel_p, m_rnd, params,
-                    lam_rnd_fn=lam_rnd_fn, dln_lrnd_fn=dln_lrnd_fn, xi_bundle=xi_bundle, cache_tag=cache_tag,
-                ),
-                0.0,
-            )
-            pm /= max(float(np.sum(pm * w_fg)), 1e-300)
-            loss += mi.bridge_kl_weight * wb * float(
-                np.sum(w_fg * np.where(pt > 1e-12, pt * np.log(pt / np.maximum(pm, 1e-12)), 0.0))
-            )
-        i_b = np.array(
-            [
-                max(
-                    sum(
-                        sw
-                        * float(
-                            np.sum(
-                                schechter_phi_1h_tapered(l1q, sch_p, lambda_1h_min=bounds.lambda_1h_min)
-                                * p_lob_given_l1h_percolated(
-                                    sl, l1q, sel_p, m_rnd, params,
-                                    lam_rnd_fn=lam_rnd_fn, dln_lrnd_fn=dln_lrnd_fn, xi_bundle=xi_bundle, cache_tag=cache_tag,
-                                )
-                                * dl1q
-                            )
-                        )
-                        for sl, sw, l1q, dl1q in qp
-                    ),
-                    1e-30,
-                )
-                for qp in bin_q
-            ],
-            dtype=np.float64,
+        pm_all = np.where(
+            use_valid,
+            schechter_phi_1h_tapered(use_l1g, sch_p, lambda_1h_min=bounds.lambda_1h_min)
+            * p_lob_given_l1h_percolated(
+                use_lob_2d,
+                use_l1g,
+                sel_p,
+                m_rnd,
+                params,
+                lam_rnd_fn=lam_rnd_fn,
+                dln_lrnd_fn=dln_lrnd_fn,
+                xi_bundle=xi_bundle,
+                cache_tag=cache_tag,
+            ),
+            0.0,
         )
+        pm_all /= np.maximum(np.sum(pm_all * w_fg[None, :], axis=1, keepdims=True), 1e-300)
+        kl_all = np.sum(
+            w_fg[None, :]
+            * np.where(p_tgt_arr > 1e-12, p_tgt_arr * np.log(p_tgt_arr / np.maximum(pm_all, 1e-12)), 0.0),
+            axis=1,
+        )
+        loss = float(mi.bridge_kl_weight * np.sum(w_bins * kl_all))
+
+        phi_3d = schechter_phi_1h_tapered(bq_l1, sch_p, lambda_1h_min=bounds.lambda_1h_min)
+        p_3d = p_lob_given_l1h_percolated(
+            bq_sl_3d,
+            bq_l1,
+            sel_p,
+            m_rnd,
+            params,
+            lam_rnd_fn=lam_rnd_fn,
+            dln_lrnd_fn=dln_lrnd_fn,
+            xi_bundle=xi_bundle,
+            cache_tag=cache_tag,
+        )
+        i_b = np.maximum(np.sum(phi_3d * p_3d * bq_sw_dl1, axis=(1, 2)), 1e-30)
         phi = n_tot / float(np.sum(i_b))
         n_pred = i_b * phi
         ll_cnt = float(np.sum(n_obs_all * np.log(n_pred / n_obs_all) - (n_pred - n_obs_all)))
@@ -561,15 +577,19 @@ def deconvolve_cluster_slice(
 
         hi_k = max(float(b["lob"].max()), 1.15 * float(b["lhi"]) if b["lhi"] < 120.0 else 360.0)
         k_l1 = np.geomspace(bounds.lambda_1h_min, hi_k, n_knots, dtype=np.float64)
-        base_k = np.zeros((n_knots, n_cell), dtype=np.float64)
-        c_k = np.zeros((n_knots, n_cell, n_cell), dtype=np.float64)
-        sel_u_k = np.zeros((n_knots, n_cell), dtype=np.float64)
-        for j, lv in enumerate(k_l1):
-            base_k[j], _, _, c_k[j], sel_u_k[j], _, _ = eval_radial_profile(
-                b, float(lv), prof_p, bh_sp, params,
-                n_rings=n_rings, n_aperture_annuli=n_in, n_color_bands=n_dsb,
-                Delta_s_widths=ds_widths, use_rho_scaling=True,
-            )
+        base_k, _, _, c_k, sel_u_k, _, _ = eval_radial_profile_batch(
+            b,
+            k_l1,
+            prof_p,
+            bh_sp,
+            params,
+            n_rings=n_rings,
+            n_aperture_annuli=n_in,
+            n_color_bands=n_dsb,
+            Delta_s_widths=ds_widths,
+            use_rho_scaling=True,
+            compute_cov=True,
+        )
         _, _, _, mu2h_k = eval_sightline_kernel_params(
             k_l1, sel_p, params,
             lam_rnd_fn=lam_rnd_fn, dln_lrnd_fn=dln_lrnd_fn, xi_bundle=xi_bundle,
@@ -793,7 +813,7 @@ def deconvolve_cluster_slice(
                     mu_raw = _eval_mu_raw_vec(idx_c, l1_g[s0:s1])
                     mu_y = np.log(np.maximum(mu_raw / bg_safe[idx_c][:, None, :] + a_b[None, None, :], 1e-4)) - 0.5 * diag_cu
                     res = y_obs[idx_c][:, None, :] - mu_y
-                    c2_out[s0:s1] = np.einsum("mgk,kl,mgl->mg", res, c_inv, res)
+                    c2_out[s0:s1] = np.sum((res @ c_inv) * res, axis=-1)
                 return f_g, w_g, l1_g, c2_out, c_inv
 
             for _ in range(2):
@@ -834,7 +854,7 @@ def deconvolve_cluster_slice(
                 mu_fg_raw = _eval_mu_raw_vec(te_c, l1_fg[s0:s1])
                 mu_fg_y = np.log(np.maximum(mu_fg_raw / bg_safe[te_c][:, None, :] + a_b[None, None, :], 1e-4)) - 0.5 * diag_cu_e
                 res_fg = y_obs[te_c][:, None, :] - mu_fg_y
-                c2_fg[s0:s1] = np.einsum("mgk,kl,mgl->mg", res_fg, c_inv_e, res_fg)
+                c2_fg[s0:s1] = np.sum((res_fg @ c_inv_e) * res_fg, axis=-1)
             logl_sp[te] = np.where(l1_fg_raw >= bounds.lambda_1h_min, -0.5 * c2_fg, -1e9)
 
             lp_hyb_e = (
@@ -873,11 +893,11 @@ def deconvolve_cluster_slice(
             cdf_h = np.cumsum(wp_h, axis=1)
             cdf_h /= np.maximum(cdf_h[:, -1:], 1e-300)
             u_h = rng.uniform(size=len(te))
-            lh_hyb_draw[te] = np.array([np.interp(u_h[ii], cdf_h[ii], l1_ge[ii]) for ii in range(len(te))])
+            lh_hyb_draw[te] = _vectorized_inv_cdf(u_h, cdf_h, l1_ge)
 
             mu_te_raw = _eval_mu_raw_vec(te, lh_h_te)
             r_te = y_obs[te] - (np.log(np.maximum(mu_te_raw / bg_safe[te] + a_b[None, :], 1e-4)) - 0.5 * np.diag(c_use)[None, :])
-            c2_prof_b[te] = np.einsum("ij,jk,ik->i", r_te, c_inv_e, r_te) / dof_profile
+            c2_prof_b[te] = np.sum((r_te @ c_inv_e) * r_te, axis=-1) / dof_profile
             fold_cache.append((tr, te, f_ge, w_ge, l1_ge, c2_e))
 
         # Out-of-sample 2-component deconvolution on f_cont | lam_ob
@@ -993,10 +1013,10 @@ def deconvolve_cluster_slice(
             cdf = np.cumsum(wp_2, axis=1)
             cdf /= np.maximum(cdf[:, -1:], 1e-300)
             u_draw = rng.uniform(size=len(te))
-            lh_draw[te] = np.array([np.interp(u_draw[ii], cdf[ii], l1_ge[ii]) for ii in range(len(te))])
-            lh_med[te] = np.array([np.interp(0.50, cdf[ii], l1_ge[ii]) for ii in range(len(te))])
-            lh_q16[te] = np.array([np.interp(0.158655, cdf[ii], l1_ge[ii]) for ii in range(len(te))])
-            lh_q84[te] = np.array([np.interp(0.841345, cdf[ii], l1_ge[ii]) for ii in range(len(te))])
+            lh_draw[te] = _vectorized_inv_cdf(u_draw, cdf, l1_ge)
+            lh_med[te] = _vectorized_inv_cdf(0.50, cdf, l1_ge)
+            lh_q16[te] = _vectorized_inv_cdf(0.158655, cdf, l1_ge)
+            lh_q84[te] = _vectorized_inv_cdf(0.841345, cdf, l1_ge)
 
         w1, mu1, sig1, a1, mu2, sig2, a2 = _fit_2comp_on_indices(np.arange(n_b, dtype=np.int64))
         pdf_2comp = 0.5 * (fold_pdfs[0] + fold_pdfs[1])
