@@ -1,0 +1,100 @@
+[build-system]
+requires = ["hatchling>=1.25"]
+build-backend = "hatchling.build"
+
+[project]
+name = "redmapper-selfunc"
+version = "0.1.0"
+description = "Halo-model richness-density estimator and deconvolution pipeline for constraining the redMaPPer optical cluster selection function P(lambda_ob | lambda_1h)"
+readme = "README.md"
+license = { file = "LICENSE" }
+authors = [{ name = "Johnny H. Esteves" }]
+requires-python = ">=3.11,<3.13"
+dependencies = [
+    "numpy>=2.0,<2.3",
+    "scipy>=1.13",
+    "astropy>=7.0",
+    "h5py>=3.11",
+    "pydantic>=2.9",
+    "pyyaml>=6.0",
+    "typer>=0.12",
+    "jinja2>=3.1",
+    "fitsio>=1.2",
+    "hpgeom>=1.2",
+    "healsparse>=1.6",
+    "esutil>=0.6.12",
+    "camb>=1.5",
+    "clenspy",
+    "redmapper",
+    "smatch",
+]
+
+[project.optional-dependencies]
+validation = [
+    "matplotlib>=3.9",
+    "seaborn>=0.13",
+]
+docs = [
+    "sphinx>=7.0",
+    "myst-parser>=2.0",
+    "sphinx-wagtail-theme>=6.3.0",
+    "sphinx-copybutton>=0.5.2",
+    "pillow>=10.0",
+]
+dev = [
+    "pytest>=8.3",
+    "pytest-cov>=5.0",
+    "mypy>=1.11",
+    "ruff>=0.7",
+    "types-PyYAML>=6.0",
+]
+
+[project.scripts]
+redmapper-selfunc = "redmapper_selfunc.cli:app"
+
+[tool.uv]
+build-constraint-dependencies = ["numpy>=2.0,<2.3"]
+
+[tool.uv.sources]
+clenspy = { git = "https://github.com/estevesjh/clenspy.git", branch = "main" }
+redmapper = { git = "https://github.com/estevesjh/redmapper.git", branch = "main" }
+smatch = { git = "https://github.com/esheldon/smatch.git", branch = "master" }
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/redmapper_selfunc"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-q"
+
+[tool.ruff]
+line-length = 110
+target-version = "py312"
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B"]
+ignore = ["E501", "B008", "B023", "UP047"]
+
+[tool.mypy]
+python_version = "3.12"
+plugins = ["pydantic.mypy"]
+warn_unused_ignores = true
+warn_redundant_casts = true
+disallow_untyped_defs = true
+no_implicit_optional = true
+check_untyped_defs = true
+
+[[tool.mypy.overrides]]
+module = [
+    "clenspy.*",
+    "redmapper.*",
+    "smatch.*",
+    "fitsio.*",
+    "hpgeom.*",
+    "healsparse.*",
+    "esutil.*",
+    "scipy.*",
+    "h5py.*",
+    "astropy.*",
+]
+ignore_missing_imports = true

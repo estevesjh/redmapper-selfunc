@@ -1,0 +1,92 @@
+/* redmapper-selfunc Sphinx Wagtail Theme overrides (deep slate-navy + crimson accent) */
+
+:root {
+  --rmsf-primary: #0b3c5d;
+  --rmsf-accent: #8c1d40;
+  --rmsf-accent-light: #d96b88;
+  --dark-page: #111822;
+  --dark-surface: #17212e;
+  --dark-btn: #1f2d3f;
+  --dark-btn-border: #2f435c;
+  --dark-border: #26384e;
+}
+
+/* Known bug #1 fix: wrap long dotted Python identifiers in the sidebar TOC */
+.site-toc a {
+  overflow-wrap: anywhere;
+  word-break: break-word;
+}
+
+.bg-primary,
+header.bg-primary {
+  background-color: var(--rmsf-primary) !important;
+}
+
+a {
+  color: var(--rmsf-primary);
+}
+
+a:hover,
+a:focus {
+  color: var(--rmsf-accent);
+}
+
+/* Known bug #2 fix: remove Bootstrap stock purple/indigo leaks in dark mode */
+body.theme-dark {
+  background-color: var(--dark-page);
+}
+
+body.theme-dark #main {
+  background-color: var(--dark-surface);
+}
+
+body.theme-dark .btn-light {
+  color: #ffffff;
+  background-color: var(--dark-btn);
+  border-color: var(--dark-btn-border);
+}
+
+body.theme-dark .btn-light:hover,
+body.theme-dark .btn-light:focus,
+body.theme-dark .btn-light:not(:disabled):not(.disabled):active {
+  background-color: var(--dark-btn-border);
+  border-color: var(--dark-btn-border);
+}
+
+body.theme-dark .form-control {
+  color: #ffffff;
+  background-color: var(--dark-btn);
+  border-color: var(--dark-border);
+}
+
+body.theme-dark .input-group-text,
+body.theme-dark .input-group-text.bg-white {
+  background-color: var(--dark-btn) !important;
+  border-color: var(--dark-border);
+}
+
+body.theme-dark hr,
+body.theme-dark .border,
+body.theme-dark .with-border,
+body.theme-dark .border-top,
+body.theme-dark .border-right,
+body.theme-dark .border-bottom,
+body.theme-dark .border-left,
+body.theme-dark .sidebar-container,
+body.theme-dark .search li,
+body.theme-dark blockquote {
+  border-color: var(--dark-border) !important;
+}
+
+body.theme-dark table.docutils:not(.field-list),
+body.theme-dark table.docutils:not(.field-list) thead th {
+  background-color: transparent;
+  border-color: var(--dark-border);
+}
+
+body.theme-dark a:focus,
+body.theme-dark a:hover,
+body.theme-dark .btn-link:focus,
+body.theme-dark .btn-link:hover {
+  color: var(--rmsf-accent-light);
+}

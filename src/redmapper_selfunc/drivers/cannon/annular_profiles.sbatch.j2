@@ -1,0 +1,18 @@
+#!/bin/bash
+#SBATCH --job-name=rmsf_tile_{{ run_tag }}
+#SBATCH --account={{ account }}
+#SBATCH --partition={{ partition }}
+#SBATCH --cpus-per-task={{ cpus }}
+#SBATCH --mem={{ mem_gb }}G
+#SBATCH --time={{ time_limit }}
+#SBATCH --array={{ array_spec }}
+#SBATCH --output={{ log_dir }}/tile_%A_%a.out
+#SBATCH --error={{ log_dir }}/tile_%A_%a.err
+
+set -euo pipefail
+export OMP_NUM_THREADS=1
+export OPENBLAS_NUM_THREADS=1
+export MKL_NUM_THREADS=1
+
+module load gcc/12.2.0-fasrc01 gsl/2.7-fasrc01 python/3.12.11-fasrc02
+"{{ venv_bin }}/redmapper-selfunc" measure-annular-profiles "{{ config_yaml }}" --tile-idx "${SLURM_ARRAY_TASK_ID}"

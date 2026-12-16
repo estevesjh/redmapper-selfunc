@@ -1,0 +1,14 @@
+flowchart LR
+    A["Survey Catalogs\n(clusters, galaxies, zred, zmask)"] --> B["measure-annular-profiles\n(smatch, 44-cell x <= 20)"]
+    B --> C["stack-fullsky-profiles\n(Chan/Welford)"]
+    C --> D["richness_field_stack.h5"]
+    D --> E["calibrate-profile\n(blind stacked + counts)"]
+    E --> F["selection_model.h5"]
+    E --> G["infer-member-richness\n(2-comp deconvolution + bridge)"]
+    G --> F
+    G --> H["cluster_catalog.fits"]
+    G --> I["run_manifest.json\ntiming_profile.json"]
+    F --> J["validation/survey/\n(blind real-data checks)"]
+    H --> J
+    F --> K["validation/simulations/\n(mock truth + DM300 lensing)"]
+    H --> K
