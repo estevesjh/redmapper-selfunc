@@ -50,6 +50,11 @@ dev = [
     "types-PyYAML>=6.0",
 ]
 
+[project.urls]
+Homepage = "https://github.com/estevesjh/redmapper-selfunc"
+Repository = "https://github.com/estevesjh/redmapper-selfunc"
+Documentation = "https://redmapper-selfunc.readthedocs.io/en/latest/"
+
 [project.scripts]
 redmapper-selfunc = "redmapper_selfunc.cli:app"
 

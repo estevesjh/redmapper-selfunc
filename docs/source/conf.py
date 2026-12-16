@@ -38,6 +38,24 @@ autodoc_default_options = {
 }
 autodoc_member_order = "bysource"
 autodoc_typehints = "description"
+autodoc_mock_imports = [
+    "numpy",
+    "scipy",
+    "astropy",
+    "h5py",
+    "pydantic",
+    "yaml",
+    "typer",
+    "fitsio",
+    "hpgeom",
+    "healsparse",
+    "esutil",
+    "camb",
+    "clenspy",
+    "redmapper",
+    "smatch",
+    "numba",
+]
 
 napoleon_google_docstring = True
 napoleon_numpy_docstring = False

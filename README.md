@@ -1,5 +1,7 @@
 # `redmapper-selfunc`
 
+[![Documentation Status](https://readthedocs.org/projects/redmapper-selfunc/badge/?version=latest)](https://redmapper-selfunc.readthedocs.io/en/latest/?badge=latest)
+
 Halo-model richness-density estimator and deconvolution pipeline for constraining the redMaPPer optical cluster selection function $P(\lambda_{\mathrm{ob}} \mid \lambda_{\mathrm{1h}})$ from the observed richness surface density field $n_\lambda(R, \pi)$ (44-cell $x = R/R_\lambda \le 20$ annular-color geometry).
 
 **Blind Real-Survey Standard:** The Estimator (`src/redmapper_selfunc/`) consumes only optical survey observables (cluster catalog, galaxy catalog, `zred`, sky mask, and red-sequence color model) and writes a self-contained Output DataBlock (`richness_field_stack.h5`, `selection_model.h5`, `cluster_catalog.fits`, `run_manifest.json`, `timing_profile.json`). Real-survey diagnostics and mock truth comparisons live in the separate top-level `validation/` tree.
@@ -43,6 +45,9 @@ redmapper-selfunc slurm submit configs/des_y3_fiducial.yaml --dry-run
 ```
 
 ## Documentation
+
+Online physics and API documentation is hosted on Read the Docs:
+https://redmapper-selfunc.readthedocs.io/en/latest/
 
 Build the Sphinx documentation locally:
 
