@@ -1,6 +1,6 @@
 # Sky-Tile Annular Richness Density
 
-`Python` · `redmapper-selfunc` (`src/redmapper_selfunc/richness_field/annular_density.py`) · `Layer 5: Richness Field` · `pending Cannon profile`
+`Python` · `redmapper-selfunc` (`src/redmapper_selfunc/richness_field/annular_density.py`) · `Layer 5: Richness Field` · `~79.6 s / tile, ~6.6 s / slice (Cannon)`
 
 Measures the strictly blind 44-cell ($11$ scaled radial rings $x \in [0.20, 20.00]$ $\times$ $4$ disjoint $\Delta s$ bands) surface density $n_\lambda(x_k, \Delta s_m)$ around every cluster and $20\times$ unit-sphere random sightlines in one HEALPix `nside=8` sky tile.
 

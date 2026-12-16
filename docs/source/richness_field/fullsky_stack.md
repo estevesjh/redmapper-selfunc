@@ -1,6 +1,6 @@
 # Full-Sky Chan/Welford Stacker
 
-`Python` · `redmapper-selfunc` (`src/redmapper_selfunc/richness_field/fullsky_stack.py`) · `Layer 5: Richness Field` · `pending Cannon profile`
+`Python` · `redmapper-selfunc` (`src/redmapper_selfunc/richness_field/fullsky_stack.py`) · `Layer 5: Richness Field` · `~5.1 s HDF5 write, ~0.37 s read (Cannon)`
 
 Pools all HEALPix `nside=8` sky-tile HDF5 stacks into a single full-sky `richness_field_stack.h5` using parallel Chan/Welford covariance merging and aggregates per-tile `@timed` speed statistics (min, median, p95, max).
 

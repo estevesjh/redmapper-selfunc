@@ -1,6 +1,6 @@
 # Per-Cluster Member-Richness Deconvolution
 
-`Python` · `redmapper-selfunc` (`src/redmapper_selfunc/richness_field/member_richness_inference.py`) · `Layer 6: Likelihood` · `pending Cannon profile`
+`Python` · `redmapper-selfunc` (`src/redmapper_selfunc/richness_field/member_richness_inference.py`) · `Layer 6: Likelihood` · `~182.5 s / slice, ~251 s full-sky 4-worker wall (Cannon)`
 
 Infers the posterior distribution $P(\lambda_{\mathrm{1h}} \mid \mathbf{n}_i, \lambda_{\mathrm{ob},i}, z_i)$ for every individual cluster using 2-fold out-of-sample cross-fitting, `smatch` multi-halo neighbor templates, 2-component deconvolution on $f_{\mathrm{cont}} = 1 - \lambda_{\mathrm{1h}} / \lambda_{\mathrm{ob}}$, and a compact power-law forward bridge.
 

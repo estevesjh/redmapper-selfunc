@@ -1,6 +1,6 @@
 # Adaptive-Aperture Slope & Response Kernels
 
-`Python` · `redmapper-selfunc` (`src/redmapper_selfunc/kernels/aperture_window.py`) · `Layer 4: Kernels` · `pending Cannon profile`
+`Python` · `redmapper-selfunc` (`src/redmapper_selfunc/kernels/aperture_window.py`) · `Layer 4: Kernels` · `~2.06 ms / call (Cannon)`
 
 Self-calibrates the adaptive-aperture slope $\eta_R(\lambda_{\mathrm{ob}}, z)$ from the stacked richness field and builds the $p_{\mathrm{mem}}$-invariant 2-halo linear-response kernels $(K_{\mathrm{aper}}, K_{\mathrm{lss}})$.
 

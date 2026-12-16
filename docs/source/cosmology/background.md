@@ -1,6 +1,6 @@
 # Background Cosmology
 
-`Python` · `redmapper-selfunc` (`src/redmapper_selfunc/cosmology/background.py`) · `Layer 1: Cosmology` · `pending Cannon profile`
+`Python` · `redmapper-selfunc` (`src/redmapper_selfunc/cosmology/background.py`) · `Layer 1: Cosmology` · `~60.1 ms / call (Cannon)`
 
 Provides the flat-$\Lambda$CDM comoving distances $\chi(z)$, linear and nonlinear matter power spectra $P(k, z)$, Tinker (2010) halo bias $b(M, z)$, and linear projected correlation $w_{p,\mathrm{lin}}(R, z)$ consumed by all downstream survey, kernel, and richness-field modules.
 

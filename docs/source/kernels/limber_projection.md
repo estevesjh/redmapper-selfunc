@@ -1,6 +1,6 @@
 # Annular Limber Projection & Dispersion
 
-`Python` · `redmapper-selfunc` (`src/redmapper_selfunc/kernels/limber_projection.py`) · `Layer 4: Kernels` · `pending Cannon profile`
+`Python` · `redmapper-selfunc` (`src/redmapper_selfunc/kernels/limber_projection.py`) · `Layer 4: Kernels` · `~0.54 ms / call (Cannon)`
 
 Evaluates the projected 2D annular auto-covariance Limber integral $I_{kk'}(z)$ from `CLensPy`'s nonlinear matter power spectrum and predicts the 2-halo richness dispersion $D_\lambda = \mathrm{Var}(\lambda_{\mathrm{2h}}) / \mu_{\mathrm{2h}}$ from random-sightline $\xi_{\lambda\lambda}$.
 

@@ -1,6 +1,6 @@
 # Joint Blind Profile Calibration
 
-`Python` · `redmapper-selfunc` (`src/redmapper_selfunc/richness_field/likelihood_profile_calibration.py`) · `Layer 6: Likelihood` · `pending Cannon profile`
+`Python` · `redmapper-selfunc` (`src/redmapper_selfunc/richness_field/likelihood_profile_calibration.py`) · `Layer 6: Likelihood` · `~134.6 s / slice, ~160 s full-sky 4-worker wall (Cannon)`
 
 Jointly calibrates the 1-halo radial profile, intrinsic Schechter richness function $\phi_{\mathrm{1h}}(\lambda_{\mathrm{1h}})$, and 2-halo sightline richness kernel $P(\lambda_{\mathrm{2h}} \mid \lambda_{\mathrm{1h}}, z)$ per redshift slice using only stacked 44-cell profiles and observed cluster counts.
 

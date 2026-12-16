@@ -1,6 +1,6 @@
 # Footprint Mask & `smatch` Visibility
 
-`Python` · `redmapper-selfunc` (`src/redmapper_selfunc/survey/footprint_mask.py`) · `Layer 2: Survey` · `pending Cannon profile`
+`Python` · `redmapper-selfunc` (`src/redmapper_selfunc/survey/footprint_mask.py`) · `Layer 2: Survey` · `~0.35 s / slice, ~9.1 s / tile randoms (Cannon)`
 
 Computes center visibility `fracgood` from the volume-limited survey mask, draws uniform $S^2$ random sightlines inside each HEALPix `nside=8` sky tile, and computes per-ring unmasked comoving areas exclusively via `esheldon/smatch`.
 

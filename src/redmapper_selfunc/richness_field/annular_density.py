@@ -35,7 +35,7 @@ from redmapper_selfunc.survey.red_sequence import (
 from redmapper_selfunc.utils.data_products import SkyTileRichnessStack
 from redmapper_selfunc.utils.io import write_sky_tile_hdf5
 from redmapper_selfunc.utils.run_config import AnalysisConfig
-from redmapper_selfunc.utils.timing import reset_global_timings, snapshot_global_timings, timed
+from redmapper_selfunc.utils.timing import snapshot_global_timings, timed
 
 FloatArray = NDArray[np.float64]
 IntArray = NDArray[np.int64]
@@ -319,9 +319,6 @@ def measure_sky_tile(
     write_output: bool = True,
 ) -> tuple[SkyTileRichnessStack, Path | None]:
     """Measure blind 44-cell cluster & random richness profiles for one HEALPix nside=8 sky tile."""
-    if cfg.run.profile_timings:
-        reset_global_timings(enabled=True)
-
     grid = cfg.profile_grid
     x_edges = np.asarray(grid.R_over_Rlambda_edges, dtype=np.float64)
     ds_widths = np.array([b.width for b in grid.Delta_s_bands], dtype=np.float64)
