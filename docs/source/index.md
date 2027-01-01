@@ -27,11 +27,19 @@ data/notation_dictionary
 
 cosmology/background
 survey/red_sequence
+survey/color_coordinate
 survey/aperture
 survey/footprint_mask
+selection/single_galaxy_jump_kernel
+selection/random_sky_calibration
+selection/sightline_distributions
 selection/sightline_kernel
 selection/percolation
+selection/neighbor_overlap
+selection/host_recovery
+selection/fixed_threshold_selection
 selection/richness_correlation
+kernels/correlation_models
 kernels/aperture_window
 kernels/limber_projection
 richness_field/annular_density
