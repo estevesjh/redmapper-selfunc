@@ -106,7 +106,7 @@ $$
 
 where $\Omega_{\mathrm{eff}}$ is the effective footprint solid angle in steradians and $\phi_{\mathrm{tr}}(\lambda_{\mathrm{tr}}, z) \equiv \mathrm{d}^3 N / (\mathrm{d}\lambda_{\mathrm{tr}}\,\mathrm{d}z\,\mathrm{d}\Omega)$ has units of $\mathrm{sr}^{-1}$ per unit $\lambda_{\mathrm{tr}}$ per unit $z$. Two swappable abundance models are provided:
 
-- **Modified Schechter (`form="modified_schechter"`, $\beta = 1$ gives standard Schechter):**
+- **Modified Schechter (`form="modified_schechter"`, default $\beta = 0.75$ matching Tinker08 $\otimes$ Poisson–LogNormal HOD tail curvature; $\beta = 1$ gives standard Schechter):**
 
 $$
 \phi_{\mathrm{tr}}(\lambda_{\mathrm{tr}}, z)
