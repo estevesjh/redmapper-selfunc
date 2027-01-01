@@ -1,7 +1,18 @@
-"""Layer 3 selection models: blind random-sky calibration, sightline distributions, kernel, Schechter phi_1h, percolation, and p_1g(w)."""
+"""Layer 3 selection models: blind random-sky calibration, sightline distributions, neighbor overlap, kernel, Schechter phi_1h, percolation, and p_1g(w)."""
 
 from __future__ import annotations
 
+from redmapper_selfunc.selection.neighbor_overlap import (
+    ExpPLClusteringParams,
+    NeighborOverlapConfig,
+    NeighborOverlapResult,
+    color_overlap_attenuation,
+    compute_neighbor_overlap_loss_distribution,
+    nfw_in_disc_overlap_fraction,
+    redmapper_nfw_filter_unnorm,
+    redmapper_nfw_norm,
+    two_disc_overlap_fraction,
+)
 from redmapper_selfunc.selection.percolation import (
     outer_percolation_window,
     percolation_survival,
@@ -76,8 +87,11 @@ __all__ = [
     "CoxLevyLogNormalKernelConfig",
     "CoxLevyPdfEvaluation",
     "EmgOrExponentialKernelConfig",
+    "ExpPLClusteringParams",
     "LssExtrapolationConfig",
     "LssExtrapolationResult",
+    "NeighborOverlapConfig",
+    "NeighborOverlapResult",
     "OffsetLogNormalKernelConfig",
     "RandomSkyCalibrationConfig",
     "RandomSkyCalibrationResult",
@@ -92,8 +106,10 @@ __all__ = [
     "SingleGalaxyJumpConfig",
     "SingleGalaxyJumpDistribution",
     "calibrate_random_sky_cox_levy",
+    "color_overlap_attenuation",
     "compute_frame_a_corr_1h_2h",
     "compute_frame_a_mu2h_and_offset",
+    "compute_neighbor_overlap_loss_distribution",
     "compute_single_galaxy_jump_distribution",
     "compute_single_galaxy_jump_distribution_from_redmapper",
     "corr_1h_2h_to_log_rho12",
@@ -105,6 +121,7 @@ __all__ = [
     "extrapolate_disjoint_pair_lss_variance",
     "host_var_frac_and_sig_y1",
     "moments_2h_uncorrelated",
+    "nfw_in_disc_overlap_fraction",
     "offset_lognormal_from_cumulants",
     "outer_percolation_window",
     "p_lob_given_l1h_calibration",
@@ -114,6 +131,8 @@ __all__ = [
     "redmapper_color_chisq_density",
     "redmapper_luminosity_taper",
     "redmapper_nfw_aperture_norm",
+    "redmapper_nfw_filter_unnorm",
+    "redmapper_nfw_norm",
     "redmapper_nfw_radial_filter",
     "redmapper_radial_taper",
     "redmapper_schechter_luminosity_filter",
@@ -126,4 +145,5 @@ __all__ = [
     "single_galaxy_moments",
     "solve_truncated_log_mean",
     "truncated_detected_mean_2h",
+    "two_disc_overlap_fraction",
 ]
