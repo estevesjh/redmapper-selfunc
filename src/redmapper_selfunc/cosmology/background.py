@@ -1,13 +1,21 @@
 """CLensPy cosmology façade with explicit h-unit conversions.
 
 Never imports CAMB directly; all power spectra, distances, Tinker (2010) halo bias,
-and two-halo correlation functions flow through ``CLensPy``.
+and linear/nonlinear matter correlation functions flow through ``CLensPy``.
+
+Note:
+    Every helper in this module evaluates cosmological quantities in a fixed
+    **fiducial** flat-LCDM cosmology specified by ``CosmologyConfig`` or an
+    ``astropy.cosmology.FlatLambdaCDM`` instance. When varying cosmological
+    parameters inside an inference likelihood, re-instantiate the bundle live
+    at each trial cosmology.
 """
 
 from __future__ import annotations
 
 import math
 from dataclasses import dataclass
+from typing import Literal
 
 import numpy as np
 from astropy.cosmology import FlatLambdaCDM
@@ -21,10 +29,17 @@ from redmapper_selfunc.utils.timing import timed
 
 FloatArray = NDArray[np.float64]
 
+# Critical density at z = 0 in (h^-1 Msun) / (h^-1 Mpc)^3 (PDG / Astropy standard).
+_RHO_CRIT0_HI_MSUN_PER_MPC3: float = 2.77536627e11
+
 
 @dataclass
 class CosmologyBundle:
     """Cached CLensPy cosmology objects with explicit h^-1 Mpc accessors.
+
+    All methods evaluate quantities in this bundle's fixed fiducial flat-LCDM
+    cosmology. Re-construct the bundle for each trial cosmology when sampling
+    cosmological parameters.
 
     Attributes:
         config: Cosmological parameters used to construct this bundle.
@@ -32,6 +47,7 @@ class CosmologyBundle:
         pk_nl: Nonlinear matter power spectrum grid from CLensPy.
         pk_lin: Linear matter power spectrum grid from CLensPy.
         two_halo: Linear halo-model ``TwoHaloTerm`` from CLensPy.
+        two_halo_nonlinear: Nonlinear halo-model ``TwoHaloTerm`` from CLensPy.
         bias_model: Tinker (2010) ``BiasModel`` from CLensPy.
         dist_model: ``ComovingDistance`` interpolator from CLensPy.
     """
@@ -41,29 +57,87 @@ class CosmologyBundle:
     pk_nl: PkGrid
     pk_lin: PkGrid
     two_halo: TwoHaloTerm
+    two_halo_nonlinear: TwoHaloTerm
     bias_model: BiasModel
     dist_model: ComovingDistance
 
     @property
     def h(self) -> float:
-        """Dimensionless Hubble parameter h = H0 / 100."""
+        """Dimensionless Hubble parameter h = H0 / 100 in the fiducial cosmology."""
         return self.config.h
 
     def chi_hiMpc(self, z: FloatArray | float) -> FloatArray:
-        """Comoving radial distance chi(z) in h^-1 Mpc."""
+        """Comoving radial distance chi(z) in h^-1 Mpc (fiducial cosmology)."""
         return np.asarray(self.dist_model.chi(z), dtype=np.float64) * self.h
 
     def dchi_dz_hiMpc(self, z: float) -> float:
-        """Comoving radial derivative d chi / dz in h^-1 Mpc per unit z."""
+        """Comoving radial derivative d chi / dz in h^-1 Mpc per unit z (fiducial cosmology)."""
         return float(self.dist_model.dchi_dz(float(z))) * self.h
 
     def wp_lin_hiMpc(self, R_hiMpc: FloatArray, z_eff: float) -> FloatArray:
-        """Linear projected matter correlation w_{p,lin}(R, z) in h^-1 Mpc."""
+        """Linear projected matter correlation w_{p,lin}(R, z) in h^-1 Mpc (fiducial cosmology)."""
         r_mpc = np.asarray(R_hiMpc, dtype=np.float64) / self.h
         return np.asarray(self.two_halo.sigma(r_mpc, float(z_eff)), dtype=np.float64) * self.h
 
+    def xi_mm_3d_hiMpc(
+        self,
+        r_hiMpc: FloatArray | float,
+        z_eff: float,
+        power_spectrum: Literal["nonlinear", "linear"] = "nonlinear",
+    ) -> FloatArray:
+        """3D matter correlation function xi_mm(r, z) for comoving r in h^-1 Mpc.
+
+        Evaluates ``CLensPy``'s FFTLog ``TwoHaloTerm.xi`` in this bundle's
+        fiducial cosmology using either the nonlinear (Halofit) or linear
+        ``PkGrid``. Input array shapes are preserved.
+
+        Args:
+            r_hiMpc: Comoving 3D separation r in h^-1 Mpc (scalar or ndarray).
+            z_eff: Effective redshift.
+            power_spectrum: ``"nonlinear"`` (default) or ``"linear"`` matter
+                power spectrum backend.
+
+        Returns:
+            Dimensionless 3D matter correlation xi_mm(r, z) matching the shape
+            of ``r_hiMpc``.
+
+        Raises:
+            ValueError: If ``power_spectrum`` is not ``"nonlinear"`` or ``"linear"``.
+        """
+        if power_spectrum == "nonlinear":
+            term = self.two_halo_nonlinear
+        elif power_spectrum == "linear":
+            term = self.two_halo
+        else:
+            raise ValueError(
+                f"Unsupported power_spectrum={power_spectrum!r}; expected 'nonlinear' or 'linear'."
+            )
+
+        r_arr = np.asarray(r_hiMpc, dtype=np.float64)
+        orig_shape = r_arr.shape
+        r_mpc_flat = np.maximum(r_arr.ravel() / self.h, 1.0e-4)
+        xi_flat = np.asarray(term.xi(r_mpc_flat, float(z_eff)), dtype=np.float64)
+        return xi_flat.reshape(orig_shape)
+
+    def r200m_comoving_hiMpc(self, M_200m_hiMsun: FloatArray | float) -> FloatArray:
+        """Comoving spherical-overdensity radius R_200m(M_200m) in h^-1 Mpc.
+
+        Evaluated in the bundle's fiducial cosmology from
+        ``M_200m = (4 pi / 3) * 200 * Omega_m0 * rho_crit0 * R_200m^3``
+        (redshift-independent in comoving coordinates).
+
+        Args:
+            M_200m_hiMsun: Halo mass M_200m in h^-1 Msun.
+
+        Returns:
+            Comoving R_200m in h^-1 Mpc matching the shape of ``M_200m_hiMsun``.
+        """
+        m_arr = np.maximum(np.asarray(M_200m_hiMsun, dtype=np.float64), 1.0e8)
+        rho_m0 = self.config.Omega_m0 * _RHO_CRIT0_HI_MSUN_PER_MPC3
+        return np.cbrt(3.0 * m_arr / (4.0 * math.pi * 200.0 * rho_m0))
+
     def halo_bias_tinker10(self, M_hiMsun: FloatArray | float, z_eff: float) -> FloatArray:
-        """Tinker (2010) halo bias b(M_200m, z) for mass in h^-1 Msun."""
+        """Tinker (2010) halo bias b(M_200m, z) for mass in h^-1 Msun (fiducial cosmology)."""
         m_msun = np.atleast_1d(np.asarray(M_hiMsun, dtype=np.float64)) / self.h
         return np.asarray(self.bias_model.bias(m_msun, float(z_eff)), dtype=np.float64).squeeze()
 
@@ -73,7 +147,16 @@ _COSMO_CACHE: dict[tuple[float, float, float, float, float], CosmologyBundle] = 
 
 @timed
 def get_cosmology_bundle(cfg: CosmologyConfig) -> CosmologyBundle:
-    """Return a cached ``CosmologyBundle`` for the given cosmological parameters."""
+    """Return a cached ``CosmologyBundle`` for the given fiducial cosmological parameters.
+
+    Args:
+        cfg: Flat-LCDM cosmological parameters.
+
+    Returns:
+        Cached ``CosmologyBundle`` backed by ``CLensPy`` (linear and nonlinear
+        ``PkGrid``, ``TwoHaloTerm``, Tinker 2010 ``BiasModel``, and
+        ``ComovingDistance``).
+    """
     key = (
         round(cfg.H0, 6),
         round(cfg.Omega_m0, 6),
@@ -91,6 +174,7 @@ def get_cosmology_bundle(cfg: CosmologyConfig) -> CosmologyBundle:
     pk_nl = PkGrid(cosmo=cosmo, nonlinear=True)
     pk_lin = PkGrid(cosmo=cosmo, nonlinear=False)
     two_halo = TwoHaloTerm(pk_lin.k, pk_lin.pk, zvec=pk_lin.z)
+    two_halo_nonlinear = TwoHaloTerm(pk_nl.k, pk_nl.pk, zvec=pk_nl.z)
     bias_model = BiasModel(k=pk_lin.k, P=pk_lin.pk[0], cosmo=cosmo)
     dist_model = ComovingDistance(cosmo)
 
@@ -100,11 +184,59 @@ def get_cosmology_bundle(cfg: CosmologyConfig) -> CosmologyBundle:
         pk_nl=pk_nl,
         pk_lin=pk_lin,
         two_halo=two_halo,
+        two_halo_nonlinear=two_halo_nonlinear,
         bias_model=bias_model,
         dist_model=dist_model,
     )
     _COSMO_CACHE[key] = bundle
     return bundle
+
+
+@timed
+def cosmology_bundle_from_astropy(
+    cosmo: FlatLambdaCDM,
+    *,
+    sigma_8: float,
+    n_s: float,
+) -> CosmologyBundle:
+    """Build or fetch a cached ``CosmologyBundle`` from an ``astropy`` cosmology object.
+
+    Evaluates all ``CLensPy`` tables in the fixed fiducial flat-LCDM cosmology
+    represented by ``cosmo`` together with explicit perturbation parameters
+    ``sigma_8`` and ``n_s`` (which ``astropy.cosmology.FlatLambdaCDM`` does not
+    store natively).
+
+    Args:
+        cosmo: An ``astropy.cosmology.FlatLambdaCDM`` background cosmology.
+        sigma_8: Linear matter fluctuation amplitude in 8 h^-1 Mpc spheres.
+        n_s: Primordial scalar spectral index.
+
+    Returns:
+        Cached ``CosmologyBundle`` configured for ``cosmo``.
+
+    Raises:
+        TypeError: If ``cosmo`` is not an ``astropy.cosmology.FlatLambdaCDM``.
+    """
+    if not isinstance(cosmo, FlatLambdaCDM):
+        raise TypeError(
+            f"Expected astropy.cosmology.FlatLambdaCDM, got {type(cosmo).__name__}."
+        )
+    h0 = float(cosmo.H0.value)
+    om0 = float(cosmo.Om0)
+    ob0_raw = getattr(cosmo, "Ob0", None)
+    if ob0_raw is not None and float(ob0_raw) > 0.005:
+        ob0 = float(ob0_raw)
+    else:
+        ob0 = min(0.048, 0.20 * om0)
+
+    cfg = CosmologyConfig(
+        H0=h0,
+        Omega_m0=om0,
+        Omega_b0=ob0,
+        sigma_8=float(sigma_8),
+        n_s=float(n_s),
+    )
+    return get_cosmology_bundle(cfg)
 
 
 def halo_bias_spline_lambda_1h(
@@ -114,6 +246,9 @@ def halo_bias_spline_lambda_1h(
     M_pivot_hiMsun: float = 1.15e14,
 ) -> tuple[CubicSpline, float, float]:
     """Build a CubicSpline of relative halo bias b(lambda_1h)/b(20) vs ln(lambda_1h).
+
+    Evaluated in ``bundle``'s fiducial cosmology via CLensPy's Tinker (2010)
+    ``BiasModel``.
 
     Returns:
         Tuple ``(bh_spline_l1h, bh_20, beta_bh)``.
