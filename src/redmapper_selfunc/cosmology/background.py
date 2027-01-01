@@ -7,7 +7,7 @@ and two-halo correlation functions flow through ``CLensPy``.
 from __future__ import annotations
 
 import math
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 import numpy as np
 from astropy.cosmology import FlatLambdaCDM
@@ -43,6 +43,7 @@ class CosmologyBundle:
     two_halo: TwoHaloTerm
     bias_model: BiasModel
     dist_model: ComovingDistance
+    _xi_cache: dict[tuple[float, bool], TwoHaloTerm] = field(default_factory=dict, repr=False)
 
     @property
     def h(self) -> float:
@@ -53,6 +54,11 @@ class CosmologyBundle:
         """Comoving radial distance chi(z) in h^-1 Mpc."""
         return np.asarray(self.dist_model.chi(z), dtype=np.float64) * self.h
 
+    def da_hiMpc(self, z: FloatArray | float) -> FloatArray:
+        """Angular diameter distance D_A(z) = chi(z) / (1 + z) in h^-1 Mpc."""
+        z_arr = np.asarray(z, dtype=np.float64)
+        return self.chi_hiMpc(z_arr) / (1.0 + z_arr)
+
     def dchi_dz_hiMpc(self, z: float) -> float:
         """Comoving radial derivative d chi / dz in h^-1 Mpc per unit z."""
         return float(self.dist_model.dchi_dz(float(z))) * self.h
@@ -62,6 +68,40 @@ class CosmologyBundle:
         r_mpc = np.asarray(R_hiMpc, dtype=np.float64) / self.h
         return np.asarray(self.two_halo.sigma(r_mpc, float(z_eff)), dtype=np.float64) * self.h
 
+    def xi_mm_hiMpc(
+        self,
+        r_hiMpc: FloatArray,
+        z_eff: float,
+        *,
+        nonlinear: bool = True,
+    ) -> FloatArray:
+        """3D matter correlation function xi_mm(r, z) at comoving r in h^-1 Mpc.
+
+        Evaluated via CLensPy ``TwoHaloTerm`` using either the nonlinear (Halofit)
+        or linear matter power spectrum in the bundle's cosmology.
+        """
+        z_key = round(float(z_eff), 6)
+        key = (z_key, bool(nonlinear))
+        th = self._xi_cache.get(key)
+        if th is None:
+            pk_grid = self.pk_nl if nonlinear else self.pk_lin
+            pk_z = pk_grid(pk_grid.k, z=z_key)
+            th = TwoHaloTerm(pk_grid.k, pk_z, zvec=z_key)
+            self._xi_cache[key] = th
+        r_arr = np.asarray(r_hiMpc, dtype=np.float64)
+        r_mpc = np.clip(r_arr / self.h, 0.05, 450.0)
+        return np.asarray(th.xi(r_mpc.ravel(), z_key), dtype=np.float64).reshape(r_arr.shape)
+
+    def r200m_comoving_hiMpc(self, M_hiMsun: float, z_eff: float) -> float:
+        """Comoving spherical-overdensity radius R_200m(M, z) in h^-1 Mpc."""
+        if M_hiMsun <= 0.0:
+            raise ValueError(f"M_hiMsun must be positive, got {M_hiMsun}")
+        z_f = float(z_eff)
+        rho_m_z = float(self.cosmo.Om(z_f) * self.cosmo.critical_density(z_f).to("Msun / Mpc^3").value)
+        m_msun = float(M_hiMsun) / self.h
+        r_phys_mpc = float((3.0 * m_msun / (4.0 * math.pi * 200.0 * rho_m_z)) ** (1.0 / 3.0))
+        return r_phys_mpc * (1.0 + z_f) * self.h
+
     def halo_bias_tinker10(self, M_hiMsun: FloatArray | float, z_eff: float) -> FloatArray:
         """Tinker (2010) halo bias b(M_200m, z) for mass in h^-1 Msun."""
         m_msun = np.atleast_1d(np.asarray(M_hiMsun, dtype=np.float64)) / self.h
@@ -69,6 +109,32 @@ class CosmologyBundle:
 
 
 _COSMO_CACHE: dict[tuple[float, float, float, float, float], CosmologyBundle] = {}
+
+
+def cosmology_bundle_from_astropy(
+    cosmo: FlatLambdaCDM,
+    *,
+    sigma_8: float | None = None,
+    n_s: float | None = None,
+) -> CosmologyBundle:
+    """Build or retrieve a cached ``CosmologyBundle`` from an Astropy ``FlatLambdaCDM``.
+
+    Args:
+        cosmo: Astropy ``FlatLambdaCDM`` instance supplying ``H0``, ``Om0``, and optional ``Ob0``.
+        sigma_8: Optional ``sigma_8`` override (defaults to ``cosmo.sigma8`` if present, else ``0.81``).
+        n_s: Optional ``n_s`` override (defaults to ``cosmo.n_s`` if present, else ``0.96``).
+
+    Returns:
+        Cached ``CosmologyBundle`` backed by ``CLensPy``.
+    """
+    h0 = float(cosmo.H0.value)
+    om0 = float(cosmo.Om0)
+    ob0 = float(cosmo.Ob0) if cosmo.Ob0 is not None else 0.048
+    sig8 = float(sigma_8) if sigma_8 is not None else float(getattr(cosmo, "sigma8", 0.81))
+    ns = float(n_s) if n_s is not None else float(getattr(cosmo, "n_s", 0.96))
+    return get_cosmology_bundle(
+        CosmologyConfig(H0=h0, Omega_m0=om0, Omega_b0=ob0, sigma_8=sig8, n_s=ns)
+    )
 
 
 @timed
