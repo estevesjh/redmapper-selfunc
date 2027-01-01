@@ -31,6 +31,7 @@ survey/aperture
 survey/footprint_mask
 selection/single_galaxy_jump_kernel
 selection/random_sky_calibration
+selection/sightline_distributions
 selection/sightline_kernel
 selection/percolation
 selection/richness_correlation

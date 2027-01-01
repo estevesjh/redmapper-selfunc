@@ -1,4 +1,4 @@
-"""Layer 3 selection models: sightline richness kernel, Schechter phi_1h, percolation, and p_1g(w)."""
+"""Layer 3 selection models: blind random-sky calibration, sightline distributions, kernel, Schechter phi_1h, percolation, and p_1g(w)."""
 
 from __future__ import annotations
 
@@ -20,6 +20,18 @@ from redmapper_selfunc.selection.random_sky_calibration import (
     detrend_random_richness_vs_redshift,
     evaluate_cox_levy_lognormal_pdf,
     extrapolate_disjoint_pair_lss_variance,
+)
+from redmapper_selfunc.selection.sightline_distributions import (
+    CompoundNegativeBinomialKernelConfig,
+    CoxLevyLogNormalKernelConfig,
+    EmgOrExponentialKernelConfig,
+    OffsetLogNormalKernelConfig,
+    SightlineDistributionConfig,
+    SightlineDistributionResult,
+    SightlineKernelType,
+    evaluate_sightline_distribution,
+    offset_lognormal_from_cumulants,
+    parse_sightline_distribution_config,
 )
 from redmapper_selfunc.selection.sightline_kernel import (
     compute_frame_a_corr_1h_2h,
@@ -58,11 +70,15 @@ from redmapper_selfunc.selection.single_galaxy_jump_kernel import (
 )
 
 __all__ = [
+    "CompoundNegativeBinomialKernelConfig",
     "CosmologyDependentLssConfig",
     "CosmologyFreeExpPLConfig",
+    "CoxLevyLogNormalKernelConfig",
     "CoxLevyPdfEvaluation",
+    "EmgOrExponentialKernelConfig",
     "LssExtrapolationConfig",
     "LssExtrapolationResult",
+    "OffsetLogNormalKernelConfig",
     "RandomSkyCalibrationConfig",
     "RandomSkyCalibrationResult",
     "RandomSkySightlineSample",
@@ -70,6 +86,9 @@ __all__ = [
     "RedmapperBackgroundLike",
     "RedmapperConfigLike",
     "RedshiftDetrendResult",
+    "SightlineDistributionConfig",
+    "SightlineDistributionResult",
+    "SightlineKernelType",
     "SingleGalaxyJumpConfig",
     "SingleGalaxyJumpDistribution",
     "calibrate_random_sky_cox_levy",
@@ -82,12 +101,15 @@ __all__ = [
     "eval_sightline_kernel_params",
     "eval_uncorrelated_kernel_params",
     "evaluate_cox_levy_lognormal_pdf",
+    "evaluate_sightline_distribution",
     "extrapolate_disjoint_pair_lss_variance",
     "host_var_frac_and_sig_y1",
     "moments_2h_uncorrelated",
+    "offset_lognormal_from_cumulants",
     "outer_percolation_window",
     "p_lob_given_l1h_calibration",
     "p_lob_given_l1h_percolated",
+    "parse_sightline_distribution_config",
     "percolation_survival",
     "redmapper_color_chisq_density",
     "redmapper_luminosity_taper",
