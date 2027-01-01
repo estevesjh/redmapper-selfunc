@@ -27,6 +27,7 @@ import numpy as np
 from astropy.cosmology import FlatLambdaCDM
 from numpy.typing import NDArray
 from pydantic import BaseModel, ConfigDict, Field, model_validator
+from scipy.optimize import least_squares, minimize_scalar
 
 from redmapper_selfunc.cosmology.background import (
     CosmologyBundle,
@@ -54,96 +55,112 @@ _SQRT2 = math.sqrt(2.0)
 
 
 class LineOfSightWindowConfig(BaseModel):
-    """Unified line-of-sight pair window ``[w_z * w_z](pi)`` configuration.
+    """Unified single-sightline ``w_z(pi)`` and exact pair ``[w_z * w_z](pi)`` window.
 
-    Parameterizes the normalized line-of-sight pair-separation window in comoving
-    ``h^-1 Mpc``, supporting either a single Gaussian (``sigma_pi_hiMpc``) or a
-    two-Gaussian core-plus-wing mixture
-    ``(sigma_w_core_hiMpc, sigma_w_bg_fg_hiMpc, f_bg_fg)``.
+    Parameterized on the normalized **single-sightline** line-of-sight window
+    ``w_z(pi)`` in comoving ``h^-1 Mpc``, supporting either a single Gaussian
+    (``sigma_pi_1w_hiMpc``) or a two-Gaussian core-plus-wing mixture
+    ``(sigma_core_1w_hiMpc, sigma_wing_1w_hiMpc, f_wing)``. The pair window
+    ``[w_z * w_z](pi)`` entering ``xi_{lambda lambda}(R, pi)`` is constructed
+    via exact analytic self-convolution (a single Gaussian of width
+    ``sqrt(2) * sigma_pi_1w`` or an exact 3-Gaussian mixture with weights
+    ``(1 - f)^2, 2 f (1 - f), f^2``).
 
     Attributes:
         window_type: Window family, ``"gaussian"`` or ``"two_gaussian"``.
-        sigma_pi_hiMpc: Pair-window Gaussian standard deviation in h^-1 Mpc
-            (used when ``window_type == "gaussian"``).
-        sigma_w_core_hiMpc: Core Gaussian standard deviation in h^-1 Mpc
-            (required when ``window_type == "two_gaussian"``).
-        sigma_w_bg_fg_hiMpc: Foreground/background wing Gaussian standard
-            deviation in h^-1 Mpc (required when ``window_type == "two_gaussian"``).
-        f_bg_fg: Wing mixture fraction in ``[0, 1]`` for ``"two_gaussian"``.
+        sigma_pi_1w_hiMpc: Single-sightline Gaussian standard deviation in
+            h^-1 Mpc (used when ``window_type == "gaussian"``).
+        sigma_core_1w_hiMpc: Single-sightline core Gaussian standard deviation
+            in h^-1 Mpc (required when ``window_type == "two_gaussian"``).
+        sigma_wing_1w_hiMpc: Single-sightline wing Gaussian standard deviation
+            in h^-1 Mpc (required when ``window_type == "two_gaussian"``).
+        f_wing: Single-sightline wing mixture fraction in ``[0, 1]`` for
+            ``"two_gaussian"``.
     """
 
     model_config = _STRICT_MODEL_CFG
 
     window_type: Literal["gaussian", "two_gaussian"] = "gaussian"
-    sigma_pi_hiMpc: float = Field(default=80.0, gt=0.0)
-    sigma_w_core_hiMpc: float | None = Field(default=None, gt=0.0)
-    sigma_w_bg_fg_hiMpc: float | None = Field(default=None, gt=0.0)
-    f_bg_fg: float = Field(default=0.0, ge=0.0, le=1.0)
+    sigma_pi_1w_hiMpc: float = Field(default=60.0, gt=0.0)
+    sigma_core_1w_hiMpc: float | None = Field(default=None, gt=0.0)
+    sigma_wing_1w_hiMpc: float | None = Field(default=None, gt=0.0)
+    f_wing: float = Field(default=0.0, ge=0.0, le=1.0)
 
     @model_validator(mode="after")
     def _validate_window_params(self) -> LineOfSightWindowConfig:
         if self.window_type == "gaussian":
             if (
-                self.sigma_w_core_hiMpc is not None
-                or self.sigma_w_bg_fg_hiMpc is not None
-                or self.f_bg_fg != 0.0
+                self.sigma_core_1w_hiMpc is not None
+                or self.sigma_wing_1w_hiMpc is not None
+                or self.f_wing != 0.0
             ):
                 raise ValueError(
                     "Gaussian LineOfSightWindowConfig forbids two_gaussian parameters "
-                    "(sigma_w_core_hiMpc, sigma_w_bg_fg_hiMpc, f_bg_fg)."
+                    "(sigma_core_1w_hiMpc, sigma_wing_1w_hiMpc, f_wing)."
                 )
         else:
-            if self.sigma_w_core_hiMpc is None or self.sigma_w_bg_fg_hiMpc is None:
+            if self.sigma_core_1w_hiMpc is None or self.sigma_wing_1w_hiMpc is None:
                 raise ValueError(
                     "two_gaussian LineOfSightWindowConfig requires both "
-                    "sigma_w_core_hiMpc and sigma_w_bg_fg_hiMpc."
+                    "sigma_core_1w_hiMpc and sigma_wing_1w_hiMpc."
                 )
-            if self.sigma_w_bg_fg_hiMpc < self.sigma_w_core_hiMpc:
+            if self.sigma_wing_1w_hiMpc < self.sigma_core_1w_hiMpc:
                 raise ValueError(
-                    "sigma_w_bg_fg_hiMpc must be >= sigma_w_core_hiMpc so the "
+                    "sigma_wing_1w_hiMpc must be >= sigma_core_1w_hiMpc so the "
                     "wing component is at least as broad as the core."
                 )
         return self
 
     @classmethod
-    def gaussian(cls, sigma_pi_hiMpc: float = 80.0) -> LineOfSightWindowConfig:
-        """Construct a single-Gaussian line-of-sight pair window."""
-        return cls(window_type="gaussian", sigma_pi_hiMpc=sigma_pi_hiMpc)
+    def gaussian(cls, sigma_pi_1w_hiMpc: float = 60.0) -> LineOfSightWindowConfig:
+        """Construct a single-Gaussian single-sightline line-of-sight window."""
+        return cls(window_type="gaussian", sigma_pi_1w_hiMpc=sigma_pi_1w_hiMpc)
 
     @classmethod
     def two_gaussian(
         cls,
         *,
-        sigma_w_core_hiMpc: float,
-        sigma_w_bg_fg_hiMpc: float,
-        f_bg_fg: float,
+        sigma_core_1w_hiMpc: float,
+        sigma_wing_1w_hiMpc: float,
+        f_wing: float,
     ) -> LineOfSightWindowConfig:
-        """Construct a two-Gaussian core-plus-wing line-of-sight pair window."""
+        """Construct a two-Gaussian single-sightline core-plus-wing window."""
         return cls(
             window_type="two_gaussian",
-            sigma_w_core_hiMpc=sigma_w_core_hiMpc,
-            sigma_w_bg_fg_hiMpc=sigma_w_bg_fg_hiMpc,
-            f_bg_fg=f_bg_fg,
+            sigma_core_1w_hiMpc=sigma_core_1w_hiMpc,
+            sigma_wing_1w_hiMpc=sigma_wing_1w_hiMpc,
+            f_wing=f_wing,
         )
 
     def components(self, *, single_sightline: bool = False) -> tuple[tuple[float, float], ...]:
         """Return Gaussian mixture ``((weight, sigma_hiMpc), ...)``.
 
         Args:
-            single_sightline: If ``True``, scale each component standard
-                deviation by ``1 / sqrt(2)`` to obtain the single-sightline
-                window ``w_z(pi)`` matching half the pair variance.
+            single_sightline: If ``True``, return the single-sightline window
+                ``w_z(pi)`` components directly. If ``False``, return the exact
+                analytic self-convolution ``[w_z * w_z](pi)`` components
+                (1 Gaussian for ``gaussian``; 3 Gaussians for ``two_gaussian``).
 
         Returns:
             Tuple of ``(weight, sigma_hiMpc)`` pairs summing to unit weight.
         """
-        scale = 1.0 / _SQRT2 if single_sightline else 1.0
         if self.window_type == "gaussian":
-            return ((1.0, self.sigma_pi_hiMpc * scale),)
-        assert self.sigma_w_core_hiMpc is not None and self.sigma_w_bg_fg_hiMpc is not None
+            sig = self.sigma_pi_1w_hiMpc if single_sightline else _SQRT2 * self.sigma_pi_1w_hiMpc
+            return ((1.0, sig),)
+        assert self.sigma_core_1w_hiMpc is not None and self.sigma_wing_1w_hiMpc is not None
+        f_w = self.f_wing
+        sig_c = self.sigma_core_1w_hiMpc
+        sig_w = self.sigma_wing_1w_hiMpc
+        if single_sightline:
+            return (
+                (1.0 - f_w, sig_c),
+                (f_w, sig_w),
+            )
+        # Exact self-convolution of (1 - f) N(0, sig_c^2) + f N(0, sig_w^2)
         return (
-            (1.0 - self.f_bg_fg, self.sigma_w_core_hiMpc * scale),
-            (self.f_bg_fg, self.sigma_w_bg_fg_hiMpc * scale),
+            ((1.0 - f_w) ** 2, _SQRT2 * sig_c),
+            (2.0 * f_w * (1.0 - f_w), math.hypot(sig_c, sig_w)),
+            (f_w * f_w, _SQRT2 * sig_w),
         )
 
     def max_sigma_hiMpc(self, *, single_sightline: bool = False) -> float:
@@ -531,9 +548,9 @@ def evaluate_los_single_window(
 ) -> FloatArray:
     """Evaluate the normalized single-sightline line-of-sight window ``w_z(pi)``.
 
-    Constructed by scaling each component width of ``[w_z * w_z](pi)`` by
-    ``1 / sqrt(2)``, preserving exact normalization and half the pair variance
-    (and exact auto-convolution recovery in the Gaussian case).
+    Evaluates the fundamental single-sightline mixture parameterized by
+    ``window_cfg`` directly; its exact analytic self-convolution is returned by
+    ``evaluate_los_pair_window``.
 
     Args:
         pi_hiMpc: Line-of-sight comoving offset ``pi`` in h^-1 Mpc.
@@ -1572,3 +1589,328 @@ def fit_shared_richness_bias_from_correlations(
         bias_config=bias_cfg,
         cosmology_note=model_cfg.cosmology_note,
     )
+
+
+def truncated_nfw_projected_profile(
+    R_phys_hiMpc: FloatArray | float,
+    r_s_phys_hiMpc: float,
+    r_trunc_phys_hiMpc: float,
+) -> FloatArray:
+    """Dimensionless 3D-truncated projected NFW profile ``f_trunc(R / r_s; r_trunc / r_s)``.
+
+    Evaluates the exact analytic line-of-sight projection of a sharply
+    3D-truncated NFW density profile ``rho(r) ~ (r/r_s)^-1 (1 + r/r_s)^-2``
+    for ``r <= r_trunc`` (and zero for ``R >= r_trunc``):
+
+    - ``x < 1``:
+      ``[sqrt(tau^2 - x^2)/(tau + 1) - arccosh((x^2 + tau)/(x(tau + 1)))/sqrt(1 - x^2)] / (x^2 - 1)``
+    - ``x > 1``:
+      ``[sqrt(tau^2 - x^2)/(tau + 1) - arccos((x^2 + tau)/(x(tau + 1)))/sqrt(x^2 - 1)] / (x^2 - 1)``
+    - ``x = 1``:
+      ``sqrt(tau^2 - 1) * (tau + 2) / [3 (tau + 1)^2]``
+
+    where ``x = R_phys / r_s_phys`` and ``tau = r_trunc_phys / r_s_phys``.
+    Converges smoothly to the untruncated projected NFW profile as
+    ``tau -> infinity`` with zero halo mass assumptions.
+
+    Args:
+        R_phys_hiMpc: Physical transverse separation ``R_phys`` in h^-1 Mpc.
+        r_s_phys_hiMpc: Physical NFW scale radius ``r_s`` in h^-1 Mpc.
+        r_trunc_phys_hiMpc: Physical 3D truncation radius ``r_trunc`` in h^-1 Mpc.
+
+    Returns:
+        Dimensionless projected profile values matching the shape of
+        ``R_phys_hiMpc``.
+
+    Raises:
+        ValueError: If ``r_s_phys_hiMpc <= 0`` or ``r_trunc_phys_hiMpc <= 0``.
+    """
+    if r_s_phys_hiMpc <= 0.0:
+        raise ValueError("r_s_phys_hiMpc must be strictly positive.")
+    if r_trunc_phys_hiMpc <= 0.0:
+        raise ValueError("r_trunc_phys_hiMpc must be strictly positive.")
+
+    r_arr = np.asarray(R_phys_hiMpc, dtype=np.float64)
+    x = np.maximum(r_arr / r_s_phys_hiMpc, 1.0e-8)
+    tau = float(r_trunc_phys_hiMpc / r_s_phys_hiMpc)
+
+    inside = (r_arr > 0.0) & (x < tau)
+    x_in = np.where(inside, x, min(0.5 * tau, 0.5))
+    s_term = np.sqrt(np.maximum(tau * tau - x_in * x_in, 0.0)) / (tau + 1.0)
+    arg = (x_in * x_in + tau) / (x_in * (tau + 1.0))
+
+    lt = x_in < 1.0 - 1.0e-5
+    gt = x_in > 1.0 + 1.0e-5
+
+    x_lt = np.where(lt, x_in, 0.5)
+    arg_lt = np.where(lt, arg, 1.5)
+    f_lt = (
+        s_term - np.arccosh(np.maximum(arg_lt, 1.0)) / np.sqrt(np.maximum(1.0 - x_lt * x_lt, 1.0e-12))
+    ) / np.minimum(x_lt * x_lt - 1.0, -1.0e-12)
+
+    x_gt = np.where(gt, x_in, 2.0)
+    arg_gt = np.where(gt, arg, 0.5)
+    f_gt = (
+        s_term - np.arccos(np.clip(arg_gt, -1.0, 1.0)) / np.sqrt(np.maximum(x_gt * x_gt - 1.0, 1.0e-12))
+    ) / np.maximum(x_gt * x_gt - 1.0, 1.0e-12)
+
+    f_eq = (
+        math.sqrt(max(tau * tau - 1.0, 0.0)) * (tau + 2.0) / (3.0 * (tau + 1.0) ** 2)
+        if tau > 1.0
+        else 0.0
+    )
+
+    f_val = np.where(lt, f_lt, np.where(gt, f_gt, f_eq))
+    return np.where(inside, np.maximum(f_val, 0.0), 0.0)
+
+
+@timed
+def fit_exppl_from_xi_lambda_lambda(
+    R_hiMpc: FloatArray,
+    xi_ll_obs: FloatArray,
+    xi_ll_err: FloatArray,
+    R_ap_hiMpc: float,
+    z_eff: float,
+    los_window: LineOfSightWindowConfig,
+    *,
+    r_0_hiMpc: float = 10.0,
+    r_cut_hiMpc: float = 60.0,
+) -> ExpPLCorrelationConfig:
+    """Blindly fit cosmology-free ``ExpPL`` ``(amplitude, gamma)`` to displaced ``xi_{lambda lambda}``.
+
+    Restricts the fit strictly to disjoint aperture pairs satisfying
+    ``R > 2 * R_ap_hiMpc`` (zero shared galaxies) at ``pi = 0``, making zero
+    ``CLensPy`` calls and using zero cosmology or mock information. Uses exact
+    variable projection in ``amplitude`` to bracket the global minimum in
+    ``gamma``, followed by bounded ``scipy.optimize.least_squares`` refinement.
+
+    Args:
+        R_hiMpc: Transverse comoving pair separations ``R`` in h^-1 Mpc.
+        xi_ll_obs: Measured random-sightline auto-correlation ``xi_{lambda lambda}(R, 0)``.
+        xi_ll_err: 1-sigma uncertainties on ``xi_ll_obs``.
+        R_ap_hiMpc: Comoving aperture radius ``R_ap`` in h^-1 Mpc.
+        z_eff: Effective redshift (stored for interface consistency; unused by ``ExpPL``).
+        los_window: Unified line-of-sight window configuration.
+        r_0_hiMpc: Fixed pivot radius ``r_0`` in h^-1 Mpc (default ``10.0``).
+        r_cut_hiMpc: Fixed large-scale exponential cutoff ``r_cut`` in h^-1 Mpc
+            (default ``60.0``).
+
+    Returns:
+        Fitted cosmology-free ``ExpPLCorrelationConfig``.
+
+    Raises:
+        ValueError: If array shapes mismatch, uncertainties are non-positive,
+            fewer than 2 disjoint points satisfy ``R > 2 * R_ap_hiMpc``, or
+            the observations do not admit a positive amplitude.
+    """
+    if R_ap_hiMpc <= 0.0:
+        raise ValueError("R_ap_hiMpc must be strictly positive.")
+    if r_0_hiMpc <= 0.0 or r_cut_hiMpc <= 0.0:
+        raise ValueError("r_0_hiMpc and r_cut_hiMpc must be strictly positive.")
+
+    r_arr = np.atleast_1d(np.asarray(R_hiMpc, dtype=np.float64))
+    y_arr = np.atleast_1d(np.asarray(xi_ll_obs, dtype=np.float64))
+    e_arr = np.atleast_1d(np.asarray(xi_ll_err, dtype=np.float64))
+    if not (r_arr.shape == y_arr.shape == e_arr.shape) or r_arr.ndim != 1:
+        raise ValueError("R_hiMpc, xi_ll_obs, and xi_ll_err must be 1D arrays of identical shape.")
+    if np.any(e_arr <= 0.0):
+        raise ValueError("xi_ll_err must be strictly positive.")
+
+    disjoint = r_arr > 2.0 * R_ap_hiMpc
+    if int(np.sum(disjoint)) < 2:
+        raise ValueError(
+            "fit_exppl_from_xi_lambda_lambda requires at least 2 disjoint points "
+            "with R_hiMpc > 2 * R_ap_hiMpc."
+        )
+
+    r_fit = r_arr[disjoint]
+    y_fit = y_arr[disjoint]
+    e_fit = e_arr[disjoint]
+    pi_zero = np.zeros_like(r_fit)
+    inv_var = 1.0 / (e_fit * e_fit)
+
+    def _unit_template(gamma_val: float) -> FloatArray:
+        cfg_unit = ExpPLCorrelationConfig(
+            amplitude=1.0,
+            gamma=float(gamma_val),
+            r_0_hiMpc=r_0_hiMpc,
+            r_cut_hiMpc=r_cut_hiMpc,
+            los_window=los_window,
+        )
+        return evaluate_xi_lambda_lambda_lss(r_fit, pi_zero, R_ap_hiMpc, z_eff, cfg_unit)
+
+    def _profile_chi2(gamma_val: float) -> float:
+        tmpl = _unit_template(gamma_val)
+        denom = float(np.sum((tmpl * tmpl) * inv_var))
+        if denom <= 0.0:
+            return 1.0e30
+        amp_opt = float(np.sum((y_fit * tmpl) * inv_var)) / denom
+        if amp_opt <= 0.0:
+            return 1.0e30
+        return float(np.sum(((y_fit - amp_opt * tmpl) / e_fit) ** 2))
+
+    # Coarse 1D scan + bounded Brent refinement for guaranteed global optimum in gamma
+    gamma_scan = np.linspace(0.60, 2.40, 10, dtype=np.float64)
+    chi2_scan = np.array([_profile_chi2(float(g)) for g in gamma_scan], dtype=np.float64)
+    idx_best = int(np.argmin(chi2_scan))
+    g_lo = float(gamma_scan[max(idx_best - 1, 0)])
+    g_hi = float(gamma_scan[min(idx_best + 1, len(gamma_scan) - 1)])
+    opt_1d = minimize_scalar(_profile_chi2, bounds=(max(g_lo, 0.10), min(g_hi, 2.90)), method="bounded")
+    gamma_init = float(opt_1d.x)
+
+    tmpl_init = _unit_template(gamma_init)
+    amp_init = float(np.sum((y_fit * tmpl_init) * inv_var)) / max(
+        float(np.sum((tmpl_init * tmpl_init) * inv_var)), 1.0e-30
+    )
+    if amp_init <= 0.0:
+        raise ValueError("Disjoint xi_{lambda lambda} observations do not admit a positive ExpPL amplitude.")
+
+    def _residuals(theta: FloatArray) -> FloatArray:
+        amp_v = math.exp(float(theta[0]))
+        gam_v = float(theta[1])
+        pred = amp_v * _unit_template(gam_v)
+        return (pred - y_fit) / e_fit
+
+    res = least_squares(
+        _residuals,
+        x0=np.array([math.log(amp_init), gamma_init], dtype=np.float64),
+        bounds=(np.array([-14.0, 0.05], dtype=np.float64), np.array([8.0, 2.95], dtype=np.float64)),
+        xtol=1.0e-10,
+        ftol=1.0e-10,
+    )
+    amp_best = math.exp(float(res.x[0]))
+    gamma_best = float(res.x[1])
+    return ExpPLCorrelationConfig(
+        amplitude=amp_best,
+        gamma=gamma_best,
+        r_0_hiMpc=r_0_hiMpc,
+        r_cut_hiMpc=r_cut_hiMpc,
+        los_window=los_window,
+    )
+
+
+@timed
+def fit_satellite_scale_radius_from_inner_xi_cl(
+    R_hiMpc: FloatArray,
+    xi_cl_obs: FloatArray,
+    xi_cl_err: FloatArray,
+    R_lam_hiMpc: float,
+    *,
+    r_trunc_phys_hiMpc: float | None = None,
+    z_eff: float = 0.4,
+) -> tuple[float, float, float]:
+    """Blindly fit physical satellite NFW scale radius ``r_s`` to inner ``xi_{c lambda}(R)``.
+
+    Fits a 3D-truncated projected NFW profile
+    ``xi_{c lambda}^{1h}(R) = amp_1h * f_trunc(R_phys / r_s; r_trunc / r_s)``
+    to the inner 1-halo core (``0 < R_hiMpc <= R_lam_hiMpc`` and
+    ``R_phys < r_trunc_phys_hiMpc``), converting comoving ``R_hiMpc`` to
+    physical ``R_phys = R_hiMpc / (1 + z_eff)``. Requires zero halo masses and
+    zero ``CLensPy`` calls.
+
+    Args:
+        R_hiMpc: Comoving transverse separations ``R`` in h^-1 Mpc.
+        xi_cl_obs: Measured stacked cluster-richness correlation ``xi_{c lambda}(R)``.
+        xi_cl_err: 1-sigma uncertainties on ``xi_cl_obs``.
+        R_lam_hiMpc: Comoving cluster aperture radius ``R_lambda`` in h^-1 Mpc
+            defining the outer boundary of the inner 1-halo core fit.
+        r_trunc_phys_hiMpc: Optional physical 3D truncation radius in h^-1 Mpc.
+            Defaults to ``2.0 * R_lam_hiMpc / (1 + z_eff)`` (matching the
+            two-aperture physical boundary where 1-halo members vanish).
+        z_eff: Effective redshift used to convert comoving ``R_hiMpc`` to
+            physical coordinates (default ``0.4``).
+
+    Returns:
+        Tuple ``(r_s_phys_hiMpc, amp_1h, chi2_red)`` where ``r_s_phys_hiMpc`` is
+        the fitted physical satellite NFW scale radius in h^-1 Mpc, ``amp_1h``
+        is the dimensionless 1-halo amplitude, and ``chi2_red`` is the reduced
+        chi-squared ``chi^2 / max(N_core - 2, 1)``.
+
+    Raises:
+        ValueError: If array shapes mismatch, uncertainties are non-positive,
+            fewer than 3 points lie inside the 1-halo core, or the inner
+            profile does not admit a positive amplitude.
+    """
+    if R_lam_hiMpc <= 0.0:
+        raise ValueError("R_lam_hiMpc must be strictly positive.")
+    if z_eff < 0.0:
+        raise ValueError("z_eff must be non-negative.")
+
+    r_arr = np.atleast_1d(np.asarray(R_hiMpc, dtype=np.float64))
+    y_arr = np.atleast_1d(np.asarray(xi_cl_obs, dtype=np.float64))
+    e_arr = np.atleast_1d(np.asarray(xi_cl_err, dtype=np.float64))
+    if not (r_arr.shape == y_arr.shape == e_arr.shape) or r_arr.ndim != 1:
+        raise ValueError("R_hiMpc, xi_cl_obs, and xi_cl_err must be 1D arrays of identical shape.")
+    if np.any(e_arr <= 0.0):
+        raise ValueError("xi_cl_err must be strictly positive.")
+
+    r_phys = r_arr / (1.0 + float(z_eff))
+    r_trunc = (
+        float(r_trunc_phys_hiMpc)
+        if r_trunc_phys_hiMpc is not None
+        else float(2.0 * R_lam_hiMpc / (1.0 + float(z_eff)))
+    )
+    if r_trunc <= 0.0:
+        raise ValueError("r_trunc_phys_hiMpc must be strictly positive.")
+
+    inner = (r_arr > 0.0) & (r_arr <= R_lam_hiMpc) & (r_phys < r_trunc)
+    if int(np.sum(inner)) < 3:
+        raise ValueError(
+            "fit_satellite_scale_radius_from_inner_xi_cl requires at least 3 inner "
+            "points satisfying 0 < R_hiMpc <= R_lam_hiMpc and R_phys < r_trunc_phys_hiMpc."
+        )
+
+    r_fit = r_phys[inner]
+    y_fit = y_arr[inner]
+    e_fit = e_arr[inner]
+    inv_var = 1.0 / (e_fit * e_fit)
+
+    def _profile_chi2(ln_rs: float) -> float:
+        rs_val = math.exp(ln_rs)
+        tmpl = truncated_nfw_projected_profile(r_fit, rs_val, r_trunc)
+        denom = float(np.sum((tmpl * tmpl) * inv_var))
+        if denom <= 0.0:
+            return 1.0e30
+        amp_opt = float(np.sum((y_fit * tmpl) * inv_var)) / denom
+        if amp_opt <= 0.0:
+            return 1.0e30
+        return float(np.sum(((y_fit - amp_opt * tmpl) / e_fit) ** 2))
+
+    # Coarse log-grid scan in physical r_s in [0.02, 2.0] h^-1 Mpc + bounded Brent + least_squares
+    ln_rs_lo, ln_rs_hi = math.log(0.02), math.log(2.0)
+    ln_rs_scan = np.linspace(ln_rs_lo, ln_rs_hi, 25, dtype=np.float64)
+    chi2_scan = np.array([_profile_chi2(float(x)) for x in ln_rs_scan], dtype=np.float64)
+    idx_best = int(np.argmin(chi2_scan))
+    b_lo = float(ln_rs_scan[max(idx_best - 1, 0)])
+    b_hi = float(ln_rs_scan[min(idx_best + 1, len(ln_rs_scan) - 1)])
+    opt_1d = minimize_scalar(_profile_chi2, bounds=(b_lo, b_hi), method="bounded")
+    rs_init = math.exp(float(opt_1d.x))
+
+    tmpl_init = truncated_nfw_projected_profile(r_fit, rs_init, r_trunc)
+    amp_init = float(np.sum((y_fit * tmpl_init) * inv_var)) / max(
+        float(np.sum((tmpl_init * tmpl_init) * inv_var)), 1.0e-30
+    )
+    if amp_init <= 0.0:
+        raise ValueError("Inner xi_{c lambda} observations do not admit a positive 1-halo amplitude.")
+
+    def _residuals(theta: FloatArray) -> FloatArray:
+        rs_v = math.exp(float(theta[0]))
+        amp_v = math.exp(float(theta[1]))
+        pred = amp_v * truncated_nfw_projected_profile(r_fit, rs_v, r_trunc)
+        return (pred - y_fit) / e_fit
+
+    res = least_squares(
+        _residuals,
+        x0=np.array([math.log(rs_init), math.log(amp_init)], dtype=np.float64),
+        bounds=(
+            np.array([math.log(0.01), -12.0], dtype=np.float64),
+            np.array([math.log(5.0), 16.0], dtype=np.float64),
+        ),
+        xtol=1.0e-10,
+        ftol=1.0e-10,
+    )
+    rs_best = math.exp(float(res.x[0]))
+    amp_best = math.exp(float(res.x[1]))
+    chi2_val = float(np.sum(res.fun * res.fun))
+    ndof = max(int(r_fit.size) - 2, 1)
+    return rs_best, amp_best, chi2_val / float(ndof)

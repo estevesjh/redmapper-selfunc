@@ -26,6 +26,7 @@ from redmapper_selfunc.selection.fixed_threshold_selection import (
 from redmapper_selfunc.selection.sightline_distributions import (
     CoxLevyLogNormalKernelConfig,
     EmgOrExponentialKernelConfig,
+    SightlineDistributionResult,
     evaluate_sightline_distribution,
 )
 from redmapper_selfunc.survey.color_coordinate import (
@@ -40,7 +41,7 @@ def _linear_color_coord(sigma_c: float = 0.025) -> ColorStretchCoordinate:
     return ColorStretchCoordinate.from_arrays(z_grid, np.full_like(z_grid, sigma_c), z_ref=0.10)
 
 
-def _smooth_gaussian_host_survival(
+def _smooth_gaussian_host_exceedance(
     deficit_grid: np.ndarray,
     lambda_tr: float,
     z_eff: float,
@@ -102,7 +103,7 @@ def test_cumulative_selection_monotonicity_exact_exponential_limit_and_partition
     cuts = [20.0, 30.0, 45.0, 60.0]
     s_by_cut = [
         compute_cumulative_richness_selection(
-            c, lam_tr_grid, 0.40, _smooth_gaussian_host_survival, sd_cl
+            c, lam_tr_grid, 0.40, _smooth_gaussian_host_exceedance, sd_cl
         )
         for c in cuts
     ]
@@ -139,7 +140,7 @@ def test_cumulative_selection_monotonicity_exact_exponential_limit_and_partition
         z_bin_edges=[0.20, 0.35, 0.50, 0.65],
         lambda_tr_grid=lam_tr_grid,
         z_grid=np.linspace(0.15, 0.70, 23, dtype=np.float64),
-        host_survival_fn=_smooth_gaussian_host_survival,
+        host_exceedance_fn=_smooth_gaussian_host_exceedance,
         sightline_dist_fn=sd_cl,
         color_coord=coord,
         photoz_cfg=pzc,
@@ -168,7 +169,7 @@ def test_deconvolve_modified_schechter_exact_noiseless_poisson_and_jackknife() -
         z_bin_edges=z_edges,
         lambda_tr_grid=lam_tr_grid,
         z_grid=z_grid,
-        host_survival_fn=_smooth_gaussian_host_survival,
+        host_exceedance_fn=_smooth_gaussian_host_exceedance,
         sightline_dist_fn=sd_cl,
     )
 
@@ -282,7 +283,7 @@ def test_deconvolve_penalized_log_spline_noiseless_and_noisy() -> None:
         z_bin_edges=z_edges,
         lambda_tr_grid=lam_tr_grid,
         z_grid=z_grid,
-        host_survival_fn=_smooth_gaussian_host_survival,
+        host_exceedance_fn=_smooth_gaussian_host_exceedance,
         sightline_dist_fn=sd_cl,
     )
 
@@ -361,7 +362,7 @@ def test_clenspy_hmf_hod_all_three_variants_and_astropy_input() -> None:
         z_bin_edges=z_edges,
         lambda_tr_grid=lam_tr_grid,
         z_grid=z_grid,
-        host_survival_fn=_smooth_gaussian_host_survival,
+        host_exceedance_fn=_smooth_gaussian_host_exceedance,
         sightline_dist_fn=sd_cl,
         color_coord=coord,
         photoz_cfg=pzc,
@@ -443,3 +444,65 @@ def test_clenspy_hmf_hod_all_three_variants_and_astropy_input() -> None:
         sel, hod_variants[1], bundle, area_deg2=5000.0, M_grid_hiMsun=m_grid
     )
     assert np.allclose(pred_5d.counts_ij, pred_mat.counts_ij, rtol=1e-12)
+
+
+def test_single_aperture_bin_sightline_bias_with_aperture_growing_mu2h() -> None:
+    """Aperture-growing mu_2h(R_k) yields exact single-aperture bin Delta lambda_2h with zero mismatch bias."""
+    lam_edges = np.array([20.0, 30.0, 45.0, 60.0, np.inf])
+    z_edges = np.array([0.30, 0.45])
+    lam_tr_grid = np.array([10.0, 18.0, 25.0, 38.0, 52.0, 75.0], dtype=np.float64)
+    z_grid = np.array([0.375], dtype=np.float64)
+
+    def _mu2h_of_cut(lcut: float) -> float:
+        # Steeply growing sightline richness with aperture radius R_lambda ~ lambda_cut^0.2.
+        return 3.5 * ((lcut / 20.0) ** 0.60)
+
+    def _aperture_growing_sightline(ltr: float, z: float, lcut: float) -> SightlineDistributionResult:
+        _ = (ltr, z)
+        return evaluate_sightline_distribution(
+            mu_2h=_mu2h_of_cut(lcut),
+            config=EmgOrExponentialKernelConfig(variant="zero_inflated_exponential", f_zero=0.0),
+            d_lambda=0.02,
+        )
+
+    def _delta_host(deficit: np.ndarray, ltr: float, z: float, lcut: float) -> np.ndarray:
+        _ = (z, lcut)
+        return (ltr >= deficit).astype(np.float64)
+
+    sel = compute_binned_selection_matrix(
+        lambda_edges=lam_edges,
+        z_bin_edges=z_edges,
+        lambda_tr_grid=lam_tr_grid,
+        z_grid=z_grid,
+        host_exceedance_fn=_delta_host,
+        sightline_dist_fn=_aperture_growing_sightline,
+    )
+
+    # Confirm reference richnesses: geometric midpoints for finite bins, lower edge for open bin.
+    expected_refs = np.array([np.sqrt(20.0 * 30.0), np.sqrt(30.0 * 45.0), np.sqrt(45.0 * 60.0), 60.0])
+    assert np.allclose(sel.lambda_ref_bins, expected_refs, rtol=1e-12)
+
+    # Verify mu_2h_bin and D_lambda_bin match R_ref,k (not lower edge R_k) and Delta lambda_2h_bin
+    # equals the exact analytical truncated-exponential conditional bias at R_ref,k.
+    for ik in range(4):
+        l_lo = float(lam_edges[ik])
+        l_hi = float(lam_edges[ik + 1])
+        mu_ref = _mu2h_of_cut(float(expected_refs[ik]))
+        assert np.allclose(sel.mu_2h_bin[ik, :, 0], mu_ref, rtol=1e-10)
+        # Pure exponential has Var = mu^2 => D_lambda = mu_ref.
+        assert np.allclose(sel.D_lambda_bin[ik, :, 0], mu_ref, rtol=1e-10)
+
+        for il, ltr in enumerate(lam_tr_grid):
+            a = max(l_lo - float(ltr), 0.0)
+            if np.isinf(l_hi):
+                # E[X | X >= a] - mu = a.
+                expected_bias = a
+            else:
+                b = l_hi - float(ltr)
+                if b <= a:
+                    expected_bias = 0.0
+                else:
+                    span = b - a
+                    # E[X | X in [a, b)] = a + mu - span * exp(-span/mu) / (1 - exp(-span/mu))
+                    expected_bias = a - span * np.exp(-span / mu_ref) / (1.0 - np.exp(-span / mu_ref))
+            assert sel.delta_lambda_2h_bin[ik, il, 0] == pytest.approx(expected_bias, abs=2e-2)

@@ -192,7 +192,7 @@ Every input is a standard blind redMaPPer survey calibration product or cosmolog
 
 ## Numerical quadrature and edge-case guardrails
 
-- **Quadrature grid:** Integrate across $[z_a, z_b)$ with 10-node Gauss–Legendre quadrature; evaluate 80 uniform radial nodes on $R \in [10^{-4},\, R_{\mathrm{cut}} + 5\,r_\sigma]$, 44 uniform magnitude nodes on $m_z \in [\max(m_\star - 3.5, 12.2),\, m_{\max} + 0.35]$, and 64 hybrid $\chi^2$ bins (16 log-spaced on $[10^{-3}, 1]$ plus 48 linear on $[1, \chi^2_{\max}]$).
+- **Quadrature grid:** Integrate across $[z_a, z_b)$ with 10-node Gauss–Legendre quadrature; evaluate 80 uniform radial nodes on $R \in [10^{-4},\, R_{\mathrm{cut}} + 5\,r_\sigma]$, 44 uniform magnitude nodes on $m_{\mathrm{lo}} \le m_z \le m_{\max} + 0.35$ (where $m_{\mathrm{lo}} = m_\star - 3.5$ for $m_\star - 3.5 > 12.2$ and $m_{\mathrm{lo}} = 12.2$ otherwise), and 64 hybrid $\chi^2$ bins (16 log-spaced on $[10^{-3}, 1]$ plus 48 linear on $[1, \chi^2_{\max}]$).
 - **Non-finite `bkgfile` sentinel (`+inf`):** RedMaPPer's `Background.sigma_g_lookup` returns `+\infty` in unpopulated bright-magnitude cells. Always zero out non-finite entries in $\mathrm{d}N_{\mathrm{bkg}}$ (and set $p_{\mathrm{mem}} = 0$ there) before accumulating the histogram or moments.
 - **Zero-bin handling for 1D FFT:** Histogram visible weights $w \ge 10^{-3}$ onto bin width $\Delta w = 0.05$ centered at $n\,\Delta w$, moving any mass in $(0, \Delta w / 2)$ into bin $n = 1$ so $p_{\mathrm{1g}}[0] = 0$. This guarantees every draw contributes strictly positive richness and prevents artificial zero-weight atoms from distorting $\bar{N}_{\mathrm{1g}}$.
 

@@ -30,8 +30,11 @@ from redmapper_selfunc.kernels.correlation_models import (
     evaluate_xi_3d_hiMpc,
     evaluate_xi_cluster_lambda_2h,
     evaluate_xi_lambda_lambda_lss,
+    fit_exppl_from_xi_lambda_lambda,
+    fit_satellite_scale_radius_from_inner_xi_cl,
     fit_shared_richness_bias_from_correlations,
     predict_mean_sightline_richness,
+    truncated_nfw_projected_profile,
 )
 from redmapper_selfunc.kernels.limber_projection import (
     annular_auto_integral,
@@ -63,9 +66,12 @@ __all__ = [
     "evaluate_xi_3d_hiMpc",
     "evaluate_xi_cluster_lambda_2h",
     "evaluate_xi_lambda_lambda_lss",
+    "fit_exppl_from_xi_lambda_lambda",
+    "fit_satellite_scale_radius_from_inner_xi_cl",
     "fit_shared_richness_bias_from_correlations",
     "gl_lambda_1h_nodes",
     "gl_unit_nodes",
     "pmem_color_quadrature",
     "predict_mean_sightline_richness",
+    "truncated_nfw_projected_profile",
 ]

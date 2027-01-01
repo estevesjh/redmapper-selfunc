@@ -186,7 +186,7 @@ class SatelliteProfileConfig(BaseModel):
         """Evaluate 3D physical satellite truncation radius ``r_trunc(lambda_tr, z)`` in h^-1 Mpc.
 
         Defaults to physical ``R_200m`` scaling ``(lambda_tr / lambda_pivot)^r_trunc_slope``
-        times ``((1 + z) / (1 + z_pivot))^r_trunc_z_slope`` anchored at
+        times ``((1 + z) / (1 + z_pivot))^r_trunc_z_slope`` normalized at
         ``r_trunc_over_rlam * R_lambda(lambda_pivot)`` so fixed physical ``R_lambda``
         naturally encloses a larger fraction of the halo at higher redshift.
         """
@@ -675,9 +675,18 @@ def _eval_membership_given_sigma_nfw(
         max_mag = m_star - 2.5 * math.log10(lval_ref)
         m_lo = max(m_star - 3.5, 12.2)
         m_hi = max_mag + 0.25
-        u01, w01 = _gl_01(cfg.n_mag_quad)
-        m_nodes = m_lo + (m_hi - m_lo) * u01
-        dm_w = (m_hi - m_lo) * w01
+        # Split Gauss-Legendre quadrature cleanly at max_mag so the sharp theta_i(m) taper
+        # across max_mag never loses ~6% of the bound-richness Schechter integral [m_lo, max_mag].
+        n_main = max(cfg.n_mag_quad, 8)
+        n_tail = 4
+        u_main, w_main = _gl_01(n_main)
+        u_tail, w_tail = _gl_01(n_tail)
+        m_main = m_lo + (max_mag - m_lo) * u_main
+        dm_main = (max_mag - m_lo) * w_main
+        m_tail = max_mag + (m_hi - max_mag) * u_tail
+        dm_tail = (m_hi - max_mag) * w_tail
+        m_nodes = np.concatenate([m_main, m_tail])
+        dm_w = np.concatenate([dm_main, dm_tail])
 
         z_idx = int(zredstr.zindex(float(z_eff)))
         m_idx = int(zredstr.lumrefmagindex(max_mag))
@@ -688,8 +697,7 @@ def _eval_membership_given_sigma_nfw(
         # Normalize Schechter weights strictly over the bound-richness luminosity range m <= max_mag
         # (L >= L_ref) so adding the soft faint buffer [max_mag, m_hi] never dilutes A_lambda.
         w_m = phi_m * dm_w
-        in_ref = m_nodes <= max_mag
-        w_ref_sum = float(np.sum(w_m[in_ref])) if np.any(in_ref) else float(np.sum(w_m))
+        w_ref_sum = float(np.sum(w_m[:n_main]))
         if w_ref_sum > 0.0:
             w_m = w_m / w_ref_sum
 
@@ -799,8 +807,10 @@ def evaluate_host_recovery_mean(
             ``bkgfile`` is used without ``da_hiMpc``.
 
     Returns:
-        Mean 3D host recovery ``A_lambda^3D`` in ``[0, 1]`` matching the
-        broadcast shape of ``(R_off_phys_hiMpc, delta_z)``.
+        Mean 3D host recovery ``A_lambda^3D`` in ``[0, 1.03]`` (matching Paper I's
+        ``A_max = 1.03`` cap when soft faint-end luminosity or outer-shell scatter
+        elevates recovered richness slightly above unity), matching the broadcast
+        shape of ``(R_off_phys_hiMpc, delta_z)``.
 
     Raises:
         ValueError: If ``lambda_tr <= 0``, ``lambda_cut <= 0``, or ``R_off < 0``.
@@ -915,7 +925,7 @@ def evaluate_host_recovery_mean(
         a_table[ir] = np.clip(
             np.einsum("dr,r->d", p_red, w_red) + np.einsum("dr,r->d", p_blue, w_blue),
             0.0,
-            1.0,
+            1.03,
         )
 
     out = a_table[roff_inv, dz_inv].reshape(r_off_b.shape)
@@ -923,7 +933,7 @@ def evaluate_host_recovery_mean(
 
 
 @timed
-def evaluate_host_richness_survival(
+def evaluate_host_richness_exceedance(
     deficit_grid: FloatArray | float,
     lambda_tr: float,
     z_eff: float,
@@ -1115,7 +1125,7 @@ __all__ = [
     "SatelliteProfileConfig",
     "SkyMaskAttenuationConfig",
     "evaluate_host_recovery_mean",
-    "evaluate_host_richness_survival",
+    "evaluate_host_richness_exceedance",
     "projected_satellite_profile",
     "satellite_scale_radius_from_halo_mass",
 ]

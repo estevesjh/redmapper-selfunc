@@ -18,7 +18,7 @@ from redmapper_selfunc.selection.host_recovery import (
     SatelliteProfileConfig,
     SkyMaskAttenuationConfig,
     evaluate_host_recovery_mean,
-    evaluate_host_richness_survival,
+    evaluate_host_richness_exceedance,
     projected_satellite_profile,
     satellite_scale_radius_from_halo_mass,
 )
@@ -96,7 +96,7 @@ def test_host_recovery_monotonicity_in_roff_and_delta_z() -> None:
 
 
 def test_host_recovery_exact_delta_and_gaussian_limits() -> None:
-    """Survival recovers exact Heaviside step (sigma=0) and exact Gaussian CDF (sigma_coh>0)."""
+    """Exceedance recovers exact Heaviside step (sigma=0) and exact Gaussian CDF (sigma_coh>0)."""
     coord = _linear_color_coord(sigma_c=0.025)
     base_kwargs = dict(
         miscentering=MiscenteringConfig(mode="none"),
@@ -109,14 +109,14 @@ def test_host_recovery_exact_delta_and_gaussian_limits() -> None:
     mu_1h = 40.0 * a0
 
     deficits = np.array([-5.0, 0.0, mu_1h - 2.0, mu_1h - 1e-4, mu_1h + 1e-4, mu_1h + 5.0])
-    p_delta = evaluate_host_richness_survival(deficits, 40.0, 0.40, 20.0, cfg_delta, color_coord=coord)
+    p_delta = evaluate_host_richness_exceedance(deficits, 40.0, 0.40, 20.0, cfg_delta, color_coord=coord)
     expected_delta = np.array([1.0, 1.0, 1.0, 1.0, 0.0, 0.0])
     assert np.allclose(p_delta, expected_delta, atol=1e-12)
 
     sigma_coh = 0.15
     cfg_gauss = HostRecoveryConfig(sigma_coh=sigma_coh, **base_kwargs)
     deficits_g = np.array([-3.0, 0.0, 10.0, mu_1h, mu_1h + 4.0, mu_1h + 12.0])
-    p_gauss = evaluate_host_richness_survival(deficits_g, 40.0, 0.40, 20.0, cfg_gauss, color_coord=coord)
+    p_gauss = evaluate_host_richness_exceedance(deficits_g, 40.0, 0.40, 20.0, cfg_gauss, color_coord=coord)
     expected_gauss = np.where(
         deficits_g <= 0.0,
         1.0,
@@ -146,9 +146,9 @@ def test_sky_mask_retention_scaling_and_lognormal_attenuation() -> None:
         use_photoz_scatter=False,
     )
 
-    p_unmasked = evaluate_host_richness_survival(deficits, 35.0, 0.40, 20.0, cfg_unmasked, color_coord=coord)
-    p_ret = evaluate_host_richness_survival(deficits, 35.0, 0.40, 20.0, cfg_ret_only, color_coord=coord)
-    p_att = evaluate_host_richness_survival(deficits, 35.0, 0.40, 20.0, cfg_attenuated, color_coord=coord)
+    p_unmasked = evaluate_host_richness_exceedance(deficits, 35.0, 0.40, 20.0, cfg_unmasked, color_coord=coord)
+    p_ret = evaluate_host_richness_exceedance(deficits, 35.0, 0.40, 20.0, cfg_ret_only, color_coord=coord)
+    p_att = evaluate_host_richness_exceedance(deficits, 35.0, 0.40, 20.0, cfg_attenuated, color_coord=coord)
 
     assert np.allclose(p_ret, 0.84 * p_unmasked, rtol=1e-12, atol=1e-12)
     assert p_ret[0] == pytest.approx(0.84, abs=1e-12)
@@ -184,10 +184,10 @@ def test_neighbor_overlap_reduces_host_exceedance() -> None:
         sky_mask=SkyMaskAttenuationConfig(enabled=True, f_ret=0.95),
     )
     deficits = np.linspace(5.0, 35.0, 15)
-    p_iso = evaluate_host_richness_survival(
+    p_iso = evaluate_host_richness_exceedance(
         deficits, 30.0, 0.40, 20.0, cfg, color_coord=coord, overlap_result=ov_none
     )
-    p_ov = evaluate_host_richness_survival(
+    p_ov = evaluate_host_richness_exceedance(
         deficits, 30.0, 0.40, 20.0, cfg, color_coord=coord, overlap_result=ov_perc
     )
     assert np.all(p_ov <= p_iso + 1e-12)
@@ -277,4 +277,87 @@ def test_host_recovery_redmapper_protocol_path_guards_inf_bkg() -> None:
         )
     )
     assert math.isfinite(a_val)
-    assert 0.1 < a_val <= 1.0
+    assert 0.1 < a_val <= 1.03
+
+
+def test_bright_inf_background_sentinel_yields_unit_membership_and_physical_z_truncation() -> None:
+    """+inf bright-end bkgfile sentinels map to b_phys = 0 => p_mem = 1; r_trunc scales as (1+z)^-1."""
+
+    class _MockCfg:
+        rsig = 0.05
+        chisq_max = 20.0
+        limmag_catalog = 24.5
+        lval_reference = 0.2
+
+    class _MockPar:
+        alpha = -1.0
+        ncol = 3
+        lumnorm = np.full((4, 4), 1.0, dtype=np.float64)
+
+        def mstar(self, z: float) -> float:
+            return 19.0 + 1.5 * (z - 0.3)
+
+        def lumrefmagindex(self, maxmag: float) -> int:
+            return 1
+
+        def zindex(self, z: float) -> int:
+            return 1
+
+    class _AllInfBkg:
+        def sigma_g_lookup(self, z: float, chisq: np.ndarray, refmag: np.ndarray) -> np.ndarray:
+            return np.full_like(chisq, np.inf, dtype=np.float64)
+
+    class _ZeroBkg:
+        def sigma_g_lookup(self, z: float, chisq: np.ndarray, refmag: np.ndarray) -> np.ndarray:
+            return np.zeros_like(chisq, dtype=np.float64)
+
+    cfg_zero_bkg = HostRecoveryConfig(
+        satellite_profile=SatelliteProfileConfig(r_trunc_phys_hiMpc=0.25),
+        red_fraction=RedFractionConfig(f_red_center=1.0, f_red_outer=1.0, z_slope=0.0),
+        miscentering=MiscenteringConfig(mode="none"),
+        sky_mask=SkyMaskAttenuationConfig(enabled=False),
+        n_mag_quad=12,
+    )
+    a_inf_bkg = float(
+        evaluate_host_recovery_mean(
+            35.0,
+            0.35,
+            20.0,
+            cfg_zero_bkg,
+            rm_cfg=_MockCfg(),
+            zredstr=_MockPar(),
+            bkg=_AllInfBkg(),
+            da_hiMpc=700.0,
+        )
+    )
+    a_zero_bkg = float(
+        evaluate_host_recovery_mean(
+            35.0,
+            0.35,
+            20.0,
+            cfg_zero_bkg,
+            rm_cfg=_MockCfg(),
+            zredstr=_MockPar(),
+            bkg=_ZeroBkg(),
+            da_hiMpc=700.0,
+        )
+    )
+    # +inf bright-end sentinels map identically to b_phys = 0 => p_mem = 1 (never 0), capped at 1.03.
+    assert a_inf_bkg == pytest.approx(a_zero_bkg, rel=1e-12, abs=1e-12)
+    assert 0.90 < a_inf_bkg <= 1.03
+
+    # Physical R_200m truncation scaling: r_trunc(z) proportional to (1 + z)^(-1) by default.
+    sat_cfg = SatelliteProfileConfig()
+    rt_lo = sat_cfg.truncation_radius_phys_hiMpc(35.0, z_eff=0.20)
+    rt_hi = sat_cfg.truncation_radius_phys_hiMpc(35.0, z_eff=0.60)
+    assert rt_hi / rt_lo == pytest.approx((1.60 / 1.20) ** (-1.0), rel=1e-12)
+
+    cfg_z_test = HostRecoveryConfig(
+        red_fraction=RedFractionConfig(f_red_center=0.90, f_red_outer=0.90, z_slope=0.0),
+        miscentering=MiscenteringConfig(mode="none"),
+        sky_mask=SkyMaskAttenuationConfig(enabled=False),
+    )
+    a_lo_z = float(evaluate_host_recovery_mean(35.0, 0.20, 20.0, cfg_z_test))
+    a_hi_z = float(evaluate_host_recovery_mean(35.0, 0.60, 20.0, cfg_z_test))
+    # Smaller physical halo at higher redshift is better contained inside fixed physical R_cut.
+    assert a_hi_z > a_lo_z

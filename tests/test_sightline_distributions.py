@@ -17,6 +17,7 @@ from redmapper_selfunc.selection import (
     OffsetLogNormalKernelConfig,
     SightlineDistributionConfig,
     SightlineDistributionResult,
+    discrete_tempered_group_jump_weights,
     evaluate_sightline_distribution,
     offset_lognormal_from_cumulants,
     parse_sightline_distribution_config,
@@ -39,9 +40,10 @@ class _WrapperConfig(BaseModel):
                 "kernel_type": "cox_levy_lognormal",
                 "f_1g": 0.72,
                 "group_kernel_type": "tempered_stable",
-                "alpha_grp": 0.45,
+                "alpha_grp": -0.45,
                 "w_star_grp": 3.8,
                 "sigma_lss_sq": 0.12,
+                "w_max_grp": 20.0,
             },
             CoxLevyLogNormalKernelConfig,
         ),
@@ -117,7 +119,7 @@ def test_result_dataclass_forbids_extra_fields() -> None:
             grid_lambda=grid,
             pdf=np.array([0.5, 0.5], dtype=np.float64),
             cdf=np.array([0.5, 1.0], dtype=np.float64),
-            survival=np.array([1.0, 0.5], dtype=np.float64),
+            upper_tail=np.array([1.0, 0.5], dtype=np.float64),
             mean=0.5,
             variance=0.25,
             dispersion_D_lambda=0.5,
@@ -130,7 +132,15 @@ def test_result_dataclass_forbids_extra_fields() -> None:
 def test_parameter_validation_guards() -> None:
     """Verify domain validators catch invalid physical configurations."""
     with pytest.raises(ValidationError):
-        CoxLevyLogNormalKernelConfig(group_kernel_type="tempered_stable", alpha_grp=0.0)
+        CoxLevyLogNormalKernelConfig(alpha_grp=-0.80)
+    with pytest.raises(ValidationError):
+        CoxLevyLogNormalKernelConfig(alpha_grp=4.5)
+    with pytest.raises(ValidationError):
+        CoxLevyLogNormalKernelConfig(group_kernel_type="tempered_stable", alpha_grp=0.25)
+    with pytest.raises(ValidationError):
+        CoxLevyLogNormalKernelConfig(group_kernel_type="tempered_gamma", alpha_grp=-0.25)
+    with pytest.raises(ValidationError):
+        CoxLevyLogNormalKernelConfig(w_min_grp=2.0, w_max_grp=1.5)
     with pytest.raises(ValidationError):
         CoxLevyLogNormalKernelConfig(p_1g_grid=[0.1, 0.5], p_1g_weights=None)
     with pytest.raises(ValidationError):
@@ -142,6 +152,24 @@ def test_parameter_validation_guards() -> None:
             1.0,
             EmgOrExponentialKernelConfig(variant="zero_inflated_exponential", f_zero=0.0, lambda_0=2.0),
         )
+
+
+def test_discrete_tempered_group_jump_weights_canonical_convention() -> None:
+    """Verify canonical alpha_grp in (-0.75, 4.0], continuity across 0, and w_eff = (alpha+1)*w_star."""
+    dx = 0.05
+    n_fft = 4096
+    xk = np.arange(n_fft, dtype=np.float64) * dx
+    w_star = 4.0
+
+    for alpha in (-0.50, -0.10, -0.001, 0.0, 0.001, 0.10, 0.50, 1.50, 3.0):
+        nu_u = discrete_tempered_group_jump_weights(dx, n_fft, alpha, w_star)
+        assert nu_u[0] == 0.0
+        assert np.all(nu_u >= 0.0)
+        assert float(np.sum(xk * nu_u)) == pytest.approx(1.0, rel=1e-12)
+        w_eff = float(np.sum((xk**2) * nu_u))
+        m3_u = float(np.sum((xk**3) * nu_u))
+        assert w_eff == pytest.approx((alpha + 1.0) * w_star, rel=3e-3)
+        assert m3_u == pytest.approx((alpha + 1.0) * (alpha + 2.0) * (w_star**2), rel=4e-3)
 
 
 def _assert_distribution_invariants(
@@ -160,11 +188,11 @@ def _assert_distribution_invariants(
     assert np.all(np.isfinite(res.pdf))
     assert np.all(res.pdf >= 0.0)
     assert np.all((res.cdf >= 0.0) & (res.cdf <= 1.0))
-    assert np.all((res.survival >= 0.0) & (res.survival <= 1.0))
+    assert np.all((res.upper_tail >= 0.0) & (res.upper_tail <= 1.0))
     assert np.all(np.diff(res.cdf) >= -1e-12)
-    assert np.all(np.diff(res.survival) <= 1e-12)
-    assert res.survival[0] == pytest.approx(1.0, abs=1e-12)
-    assert res.survival[-1] < 1e-4
+    assert np.all(np.diff(res.upper_tail) <= 1e-12)
+    assert res.upper_tail[0] == pytest.approx(1.0, abs=1e-12)
+    assert res.upper_tail[-1] < 1e-4
     assert res.mean == pytest.approx(expected_mean, rel=1e-10)
     assert res.dispersion_D_lambda == pytest.approx(res.variance / res.mean, rel=1e-12)
 
@@ -194,41 +222,42 @@ def test_cox_levy_lognormal_variants_and_exact_moments() -> None:
     w_1g = [0.05, 0.15, 0.25, 0.35, 0.50, 0.70, 0.90]
     p_1g = [0.28, 0.24, 0.18, 0.13, 0.09, 0.05, 0.03]
 
-    # 1. Tempered-stable with Log-Normal LSS
+    # 1. Tempered-stable (canonical alpha_grp = -0.50 <= 0) with Log-Normal LSS
     cfg_ts = CoxLevyLogNormalKernelConfig(
         f_1g=0.70,
-        group_kernel_type="tempered_stable",
-        alpha_grp=0.50,
+        alpha_grp=-0.50,
         w_star_grp=3.5,
         sigma_lss_sq=0.11,
         p_1g_grid=w_1g,
         p_1g_weights=p_1g,
     )
+    assert cfg_ts.resolved_group_regime == "tempered_stable"
     res_ts = evaluate_sightline_distribution(mu_2h, cfg_ts, d_lambda=0.05)
     assert res_ts.kernel_type == "cox_levy_lognormal"
     _assert_distribution_invariants(
         res_ts, expected_mean=mu_2h, is_discrete_fft=True, mean_rtol=1e-9, var_rtol=1e-6, mu3_rtol=1e-5
     )
 
-    # Cross-check against continuous tempered-stable analytical variance formula
+    # Cross-check against canonical continuous formula w_eff,grp = (alpha_grp + 1) * w_star_grp
     w_a = np.asarray(w_1g, dtype=np.float64)
     p_a = np.asarray(p_1g, dtype=np.float64) / sum(p_1g)
     m1_1g = float(np.sum(w_a * p_a))
     m2_1g = float(np.sum((w_a**2) * p_a))
     mu_1g = cfg_ts.f_1g * mu_2h
     mu_grp = (1.0 - cfg_ts.f_1g) * mu_2h
-    k2_cont = (mu_1g / m1_1g) * m2_1g + (1.0 - cfg_ts.alpha_grp) * mu_grp * cfg_ts.w_star_grp
-    var_cont = k2_cont + cfg_ts.sigma_lss_sq * (mu_2h**2)
+    var_1h_cont = (mu_1g / m1_1g) * m2_1g + (cfg_ts.alpha_grp + 1.0) * cfg_ts.w_star_grp * mu_grp
+    var_cont = var_1h_cont + cfg_ts.sigma_lss_sq * (mu_2h**2)
     assert res_ts.variance == pytest.approx(var_cont, rel=3e-3)
 
-    # 2. Tempered-Gamma with Log-Normal LSS
+    # 2. Tempered-Gamma (canonical alpha_grp = +0.45 > 0) with Log-Normal LSS
     cfg_tg = CoxLevyLogNormalKernelConfig(
         f_1g=0.75,
         group_kernel_type="tempered_gamma",
-        alpha_grp=0.55,
+        alpha_grp=0.45,
         w_star_grp=2.5,
         sigma_lss_sq=0.09,
     )
+    assert cfg_tg.resolved_group_regime == "tempered_gamma"
     res_tg = evaluate_sightline_distribution(mu_2h, cfg_tg, d_lambda=0.05)
     _assert_distribution_invariants(
         res_tg, expected_mean=mu_2h, is_discrete_fft=True, mean_rtol=1e-9, var_rtol=1e-6, mu3_rtol=1e-5
@@ -237,8 +266,7 @@ def test_cox_levy_lognormal_variants_and_exact_moments() -> None:
     # 3. Zero-LSS pure Levy limit (sigma_lss_sq = 0)
     cfg_no_lss = CoxLevyLogNormalKernelConfig(
         f_1g=0.70,
-        group_kernel_type="tempered_stable",
-        alpha_grp=0.50,
+        alpha_grp=-0.50,
         w_star_grp=3.5,
         sigma_lss_sq=0.0,
         p_1g_grid=w_1g,
@@ -251,6 +279,37 @@ def test_cox_levy_lognormal_variants_and_exact_moments() -> None:
     assert res_ts.variance - res_no_lss.variance == pytest.approx(
         cfg_ts.sigma_lss_sq * (mu_2h**2), rel=1e-10
     )
+
+
+@pytest.mark.parametrize("alpha_grp", [-0.45, 0.50])
+def test_cox_levy_upper_rank_truncation_w_max_grp(alpha_grp: float) -> None:
+    """Upper rank truncation w_max_grp strictly lowers variance & tail while conserving mean."""
+    mu_2h = 5.5
+    cfg_untrunc = CoxLevyLogNormalKernelConfig(
+        f_1g=0.65,
+        alpha_grp=alpha_grp,
+        w_star_grp=4.5,
+        sigma_lss_sq=0.10,
+        w_max_grp=None,
+    )
+    cfg_trunc = CoxLevyLogNormalKernelConfig(
+        f_1g=0.65,
+        alpha_grp=alpha_grp,
+        w_star_grp=4.5,
+        sigma_lss_sq=0.10,
+        w_max_grp=6.0,
+    )
+
+    res_untrunc = evaluate_sightline_distribution(mu_2h, cfg_untrunc, d_lambda=0.05)
+    res_trunc = evaluate_sightline_distribution(mu_2h, cfg_trunc, d_lambda=0.05)
+
+    _assert_distribution_invariants(
+        res_trunc, expected_mean=mu_2h, is_discrete_fft=True, mean_rtol=1e-9, var_rtol=1e-6, mu3_rtol=1e-5
+    )
+    assert res_trunc.mean == pytest.approx(mu_2h, rel=1e-10)
+    assert res_trunc.variance < res_untrunc.variance
+    assert res_trunc.third_central_moment < res_untrunc.third_central_moment
+    assert float(res_trunc.exceedance_at(18.0)) < float(res_untrunc.exceedance_at(18.0))
 
 
 def test_compound_negative_binomial_variants_and_exact_moments() -> None:
@@ -383,9 +442,9 @@ def test_emg_and_exponential_variants_and_exact_moments() -> None:
     )
     res_tail = evaluate_sightline_distribution(mu_2h, cfg_tail, d_lambda=0.01)
     assert res_tail.mean == pytest.approx(mu_2h, rel=1e-12)
-    # Check analytical survival at lambda = 5.0
+    # Check analytical exceedance at lambda = 5.0
     tau_expected = 1.0 / (mu_2h / 0.90 - 2.0)
-    assert float(res_tail.survival_at(5.0)) == pytest.approx(
+    assert float(res_tail.exceedance_at(5.0)) == pytest.approx(
         0.90 * math.exp(-tau_expected * (5.0 - 2.0)), rel=1e-3
     )
 
@@ -411,7 +470,7 @@ def test_polymorphic_interface_helpers_and_timing() -> None:
     reset_global_timings(enabled=True)
     mu_2h = 6.0
     configs: list[SightlineDistributionConfig | dict[str, Any]] = [
-        {"kernel_type": "cox_levy_lognormal", "f_1g": 0.75, "alpha_grp": 0.5, "w_star_grp": 3.5},
+        {"kernel_type": "cox_levy_lognormal", "f_1g": 0.75, "alpha_grp": -0.50, "w_star_grp": 3.5},
         {"kernel_type": "compound_negative_binomial", "f_1g": 0.88, "xi_hh_ww": 0.095},
         offset_lognormal_from_cumulants(mu_2h, 0.90, 0.10),
         EmgOrExponentialKernelConfig(variant="emg", sigma_gauss=0.8, emg_exp_fraction=0.5),
@@ -422,16 +481,16 @@ def test_polymorphic_interface_helpers_and_timing() -> None:
         res = evaluate_sightline_distribution(mu_2h, cfg, d_lambda=0.05, lambda_max=50.0)
         assert res.grid_lambda[-1] <= 50.0 + 1e-9
         assert res.mean == pytest.approx(mu_2h, rel=1e-10)
-        s_vec = res.survival_at(x_query)
+        t_vec = res.exceedance_at(x_query)
         p_vec = res.pdf_at(x_query)
-        assert s_vec.shape == x_query.shape
+        assert t_vec.shape == x_query.shape
         assert p_vec.shape == x_query.shape
-        assert s_vec[0] == 1.0
-        assert s_vec[1] == pytest.approx(1.0, abs=1e-12)
-        assert np.all(np.diff(s_vec) <= 1e-12)
+        assert t_vec[0] == 1.0
+        assert t_vec[1] == pytest.approx(1.0, abs=1e-12)
+        assert np.all(np.diff(t_vec) <= 1e-12)
         assert p_vec[0] == 0.0
         assert np.all(p_vec >= 0.0)
-        assert float(res.survival_at(6.0)) == pytest.approx(float(s_vec[3]), abs=1e-12)
+        assert float(res.exceedance_at(6.0)) == pytest.approx(float(t_vec[3]), abs=1e-12)
         assert float(res.pdf_at(6.0)) == pytest.approx(float(p_vec[3]), abs=1e-12)
 
     snap = snapshot_global_timings()

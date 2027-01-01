@@ -7,7 +7,7 @@ Provides a strictly blind Pydantic discriminated union (`SightlineDistributionCo
 ## Module
 
 - Source: `src/redmapper_selfunc/selection/sightline_distributions.py`
-- Public entry points: `evaluate_sightline_distribution`, `parse_sightline_distribution_config`, `offset_lognormal_from_cumulants`, `SightlineDistributionConfig`, `SightlineDistributionResult`
+- Public entry points: `evaluate_sightline_distribution`, `parse_sightline_distribution_config`, `offset_lognormal_from_cumulants`, `discrete_tempered_group_jump_weights`, `SightlineDistributionConfig`, `SightlineDistributionResult`
 
 ## Physical decomposition and kernel families
 
@@ -16,7 +16,7 @@ Along every sightline, two physical axes remain strictly distinct:
 1. **Halo-level composition:** individual intercepted halos split into **single-galaxy halos** ($\nu_{\mathrm{1g}}$, $w \le 1$) and **galaxy groups** ($\nu_{\mathrm{grp}}$, multiple red-sequence galaxies arriving together from the same halo).
 2. **Spatial clustering along the line of sight:** uncorrelated random-sky sightlines intercept both single-galaxy halos and galaxy groups, whereas correlated large-scale structure ($\sigma_{\mathrm{lss}}^2$ or $\xi_{hh}^{WW}$) clusters those same halos coherently across filaments and voids.
 
-All four families evaluate onto a uniform non-negative grid $\lambda_{\mathrm{2h}} \ge 0$ and return the density $P(\lambda_{\mathrm{2h}})$, cumulative distribution $F(x) = P(\lambda_{\mathrm{2h}} \le x)$, upper-tail probability $S(x) = P(\lambda_{\mathrm{2h}} \ge x)$, and exact analytical first three central moments ($\mu_{\mathrm{2h}}$, $\mathrm{Var}(\lambda_{\mathrm{2h}})$, $D_\lambda = \mathrm{Var}(\lambda_{\mathrm{2h}})/\mu_{\mathrm{2h}}$, and $\mu_3(\lambda_{\mathrm{2h}})$).
+All four families evaluate onto a uniform non-negative grid $\lambda_{\mathrm{2h}} \ge 0$ and return the density $P(\lambda_{\mathrm{2h}})$, cumulative distribution $F(x) = P(\lambda_{\mathrm{2h}} \le x)$, upper-tail exceedance probability $P(\lambda_{\mathrm{2h}} \ge x)$ (`upper_tail`), and exact analytical first three central moments ($\mu_{\mathrm{2h}}$, $\mathrm{Var}(\lambda_{\mathrm{2h}})$, $D_\lambda = \mathrm{Var}(\lambda_{\mathrm{2h}})/\mu_{\mathrm{2h}}$, and $\mu_3(\lambda_{\mathrm{2h}})$).
 
 ### 1. Cox–Lévy with Log-Normal LSS (`cox_levy_lognormal`)
 
@@ -26,32 +26,36 @@ $$
 \Phi_{\mathrm{CL}}(\omega)
 = \sum_{q=1}^{N_{\mathrm{GH}}} p_q\,
   \exp\!\Bigl(
-    g_q\,\bigl[\psi_{\mathrm{1g}}(\omega) + \psi_{\mathrm{grp}}(\omega)\bigr]
+    g_q\,\bigl[\ln\Phi_{\mathrm{1g}}(\omega)
+              + \ln\Phi_{\mathrm{grp}}(\omega)\bigr]
   \Bigr),
 $$
 
-evaluated deterministically via 1D FFT (`irfft`) and 32-node Gauss–Hermite quadrature $(z_q, p_q)$. Here $\nu_{\mathrm{1g}}$ carries richness fraction $f_{\mathrm{1g}}\,\mu_{\mathrm{2h}}$ with single-galaxy jump PMF $p_{\mathrm{1g}}(w)$, while galaxy groups carry $(1 - f_{\mathrm{1g}})\,\mu_{\mathrm{2h}}$ via either a tempered-stable Lévy measure ($0 < \alpha_{\mathrm{grp}} < 1$) or a tempered-Gamma jump kernel ($a_{\mathrm{grp}} = 1 - \alpha_{\mathrm{grp}} > 0$):
+evaluated deterministically via 1D FFT (`irfft`) and 32-node Gauss–Hermite quadrature $(z_q, p_q)$. Here $\nu_{\mathrm{1g}}$ carries richness fraction $f_{\mathrm{1g}}\,\mu_{\mathrm{2h}}$ with single-galaxy jump PMF $p_{\mathrm{1g}}(w)$, while galaxy groups carry $(1 - f_{\mathrm{1g}})\,\mu_{\mathrm{2h}}$ under the canonical Step 1 Lévy jump-measure convention on $\alpha_{\mathrm{grp}} \in (-0.75, 4.0]$:
 
 $$
-\nu_{\mathrm{grp}}^{\mathrm{TS}}(\mathrm{d}w)
-\propto w^{-1 - \alpha_{\mathrm{grp}}}
+\nu_{\mathrm{grp}}(\mathrm{d}w)
+\propto w^{\alpha_{\mathrm{grp}} - 1}
   \exp\!\left(-\frac{w}{w_{\star,\mathrm{grp}}}\right)\mathrm{d}w,
-\qquad
-p_{\mathrm{grp}}^{\mathrm{TG}}(w)
-\propto w^{-\alpha_{\mathrm{grp}}}
-  \exp\!\left(-\frac{w}{w_{\star,\mathrm{grp}}}\right).
+\qquad w_{\mathrm{min,grp}} \le w \le w_{\mathrm{max,grp}}.
 $$
 
-With single-realization jump cumulants $\kappa_m = \int w^m\,\nu(\mathrm{d}w)$ ($\kappa_1 = \mu_{\mathrm{2h}}$), the exact unconditional variance and third central moment are
+- **Tempered stable** ($-0.75 < \alpha_{\mathrm{grp}} \le 0$): stability index $-\alpha_{\mathrm{grp}}$, cell-integrated via 8-node Gauss–Legendre quadrature.
+- **Tempered Gamma** ($\alpha_{\mathrm{grp}} > 0$): Gamma shape $\alpha_{\mathrm{grp}}$, cell-integrated analytically via `gammainc`.
+- When untruncated, both regimes share the continuous effective group weight $w_{\mathrm{eff,grp}} = (\alpha_{\mathrm{grp}} + 1)\,w_{\star,\mathrm{grp}}$. Setting `w_max_grp` (for example $w_{\mathrm{max,grp}} = \lambda_h$ under richest-first percolation) truncates $\nu_{\mathrm{grp}}(\mathrm{d}w)$ strictly to $w \le w_{\mathrm{max,grp}}$ while conserving $\mu_{\mathrm{2h}}$.
+
+Writing the 1-halo (single-realization) jump variance and third central moment as $\langle \lambda_{\mathrm{2h}},\, \lambda_{\mathrm{2h}} \rangle_{\mathrm{1h}} = \int w^2\,\nu(\mathrm{d}w)$ and $\mu_{3,\mathrm{1h}} = \int w^3\,\nu(\mathrm{d}w)$, the exact unconditional central moments are
 
 $$
 \begin{aligned}
 \mathrm{Var}(\lambda_{\mathrm{2h}})
-&= \kappa_2 + \sigma_{\mathrm{lss}}^2\,\mu_{\mathrm{2h}}^2, \\
+&= \langle\lambda_{\mathrm{2h}},\lambda_{\mathrm{2h}}\rangle_{\mathrm{1h}}
+  + \sigma_{\mathrm{lss}}^2\,\mu_{\mathrm{2h}}^2, \\
 \mu_3(\lambda_{\mathrm{2h}})
-&= \kappa_3
-  + 3\,\sigma_{\mathrm{lss}}^2\,\mu_{\mathrm{2h}}\,\kappa_2
-  + \bigl(\sigma_{\mathrm{lss}}^6 + 3\,\sigma_{\mathrm{lss}}^4\bigr)\,
+&= \mu_{3,\mathrm{1h}}
+  + 3\,\sigma_{\mathrm{lss}}^2\,\mu_{\mathrm{2h}}\,
+    \langle\lambda_{\mathrm{2h}},\lambda_{\mathrm{2h}}\rangle_{\mathrm{1h}} \\
+&\quad + \bigl(\sigma_{\mathrm{lss}}^6 + 3\,\sigma_{\mathrm{lss}}^4\bigr)\,
     \mu_{\mathrm{2h}}^3.
 \end{aligned}
 $$
@@ -146,7 +150,7 @@ $$
 
 | `kernel_type` | Best suited for | Free shape controls | Computational cost |
 | :--- | :--- | :--- | :--- |
-| `cox_levy_lognormal` | Paper I blind random-sky calibration & full fixed-threshold $S_\lambda$ | $f_{\mathrm{1g}}, \alpha_{\mathrm{grp}}, w_{\star,\mathrm{grp}}, \sigma_{\mathrm{lss}}^2$ | ~2–5 ms (1D FFT + 32-node GH) |
+| `cox_levy_lognormal` | Paper I blind random-sky calibration & full fixed-threshold $S_\lambda$ | $f_{\mathrm{1g}}, \alpha_{\mathrm{grp}}, w_{\star,\mathrm{grp}}, \sigma_{\mathrm{lss}}^2, w_{\mathrm{max,grp}}$ | ~2–5 ms (1D FFT + 32-node GH) |
 | `compound_negative_binomial` | First-principles counts-in-cells validation (DES Y3 randoms, raw vs. deblended) | $f_{\mathrm{1g}}, \xi_{hh}^{WW}$, group kernel params | ~2–9 ms (1D FFT) |
 | `offset_lognormal` | Fast likelihood loops, empirical percolation fits, or zero-fit cumulant bridge | $b_0, \sigma_{\mathrm{ln}}$ (or 0 via bridge) | < 0.3 ms (closed form) |
 | `emg_or_exponential` | Apples-to-apples DES literature benchmarks (Costanzi+19, Grandis+21) | $f_0, \tau, \lambda_0$ or $\sigma_g, \tau$ | < 0.3 ms (closed form) |
@@ -161,16 +165,16 @@ from redmapper_selfunc.selection import (
     offset_lognormal_from_cumulants,
 )
 
-# 1. Paper I default Cox-Levy + Log-Normal LSS
+# 1. Paper I default Cox-Levy + Log-Normal LSS (canonical alpha_grp <= 0, optional rank cap)
 res_cl = evaluate_sightline_distribution(
     mu_2h=5.2,
     config={
         "kernel_type": "cox_levy_lognormal",
         "f_1g": 0.75,
-        "group_kernel_type": "tempered_stable",
-        "alpha_grp": 0.50,
+        "alpha_grp": -0.50,
         "w_star_grp": 4.0,
         "sigma_lss_sq": 0.10,
+        "w_max_grp": 20.0,
     },
 )
 
@@ -193,8 +197,8 @@ cfg_oln = offset_lognormal_from_cumulants(
 )
 res_oln = evaluate_sightline_distribution(mu_2h=5.16, config=cfg_oln)
 
-# Evaluate upper-tail probability P(lambda_2h >= x) at member richness deficits
-tail_probs = res_cl.survival_at([2.0, 5.0, 10.0, 15.0])
+# Evaluate upper-tail exceedance P(lambda_2h >= x) at member richness deficits
+tail_probs = res_cl.exceedance_at([2.0, 5.0, 10.0, 15.0])
 ```
 
 ## Public API
@@ -202,11 +206,12 @@ tail_probs = res_cl.survival_at([2.0, 5.0, 10.0, 15.0])
 | Symbol | Kind | Purpose |
 | :--- | :--- | :--- |
 | `SightlineDistributionConfig` | Discriminated union | Swappable Pydantic union discriminated on `kernel_type` (`extra="forbid"`) |
-| `CoxLevyLogNormalKernelConfig` | Pydantic dataclass | Paper I Cox–Lévy (`p_1g`, tempered-stable / tempered-Gamma galaxy groups, $\sigma_{\mathrm{lss}}^2$) |
+| `CoxLevyLogNormalKernelConfig` | Pydantic dataclass | Paper I Cox–Lévy (`p_1g`, canonical $\alpha_{\mathrm{grp}} \in (-0.75, 4.0]$, optional `w_max_grp`, $\sigma_{\mathrm{lss}}^2$) |
 | `CompoundNegativeBinomialKernelConfig` | Pydantic dataclass | First-principles Compound Negative Binomial (`p_1g`, `tempered_gamma` / `schechter_beta`, $\xi_{hh}^{WW}$) |
 | `OffsetLogNormalKernelConfig` | Pydantic dataclass | Truncated offset log-normal in $\ln(\lambda_{\mathrm{2h}} + b_0)$ on $\lambda_{\mathrm{2h}} \ge 0$ |
 | `EmgOrExponentialKernelConfig` | Pydantic dataclass | Costanzi-style zero-inflated / tail-calibrated exponential and Grandis-style EMG |
-| `SightlineDistributionResult` | Pydantic dataclass | Evaluated `grid_lambda`, `pdf`, `cdf`, `survival`, exact moments, `survival_at(x)`, `pdf_at(x)` |
+| `SightlineDistributionResult` | Pydantic dataclass | Evaluated `grid_lambda`, `pdf`, `cdf`, `upper_tail`, exact moments, `exceedance_at(x)`, `pdf_at(x)` |
+| `discrete_tempered_group_jump_weights` | Helper function | Cell-integrated canonical galaxy-group Lévy weights normalized to unit richness |
 | `evaluate_sightline_distribution` | `@timed` function | Polymorphic dispatcher evaluating any `SightlineDistributionConfig` or dict |
 | `offset_lognormal_from_cumulants` | Helper function | Zero-fit cumulant bridge mapping $(\mu_{\mathrm{2h}}, w_{\mathrm{hod}}^{\mathrm{eff}} V_\lambda^{\mathrm{sq}} / V_\lambda, \sigma_{\mathrm{lss}}^2)$ to $(b_0, \sigma_{\mathrm{ln}})$ |
 | `parse_sightline_distribution_config` | Helper function | Strict dict / JSON deserializer backed by `TypeAdapter(SightlineDistributionConfig)` |
