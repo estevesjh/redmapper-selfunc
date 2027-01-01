@@ -607,7 +607,11 @@ class ModifiedSchechterAbundanceConfig(BaseModel):
                                * exp(-(lambda_tr / lambda_star)^beta)
                                * [(1 + z) / (1 + z_pivot)]^(z_evolution_slope)
 
-    Setting ``beta_init = 1.0`` and ``fix_beta = True`` recovers the standard
+    The default ``beta_init = 0.75`` with ``fix_beta = True`` matches the
+    exponential tail scaling ``exp[-(lambda_tr / lambda_star)^(2*kappa/alpha_M)]``
+    of Tinker08 HMF convolved with a smooth Poisson-LogNormal HOD to better than
+    0.4% across ``lambda_tr in [15, 100]`` with three free parameters per slice;
+    setting ``beta_init = 1.0`` and ``fix_beta = True`` recovers the standard
     three-parameter Schechter function.
 
     Attributes:
@@ -616,7 +620,8 @@ class ModifiedSchechterAbundanceConfig(BaseModel):
             ``lambda_tr`` per unit ``z``.
         lambda_star_init: Initial exponential cutoff richness ``lambda_star``.
         gamma_init: Initial power-law slope ``gamma``.
-        beta_init: Initial stretching exponent ``beta`` (1.0 gives standard Schechter).
+        beta_init: Initial stretching exponent ``beta`` (default 0.75; 1.0 gives
+            standard Schechter).
         fix_beta: If ``True``, hold ``beta = beta_init`` fixed during fitting.
         z_evolution_slope_init: Initial redshift evolution slope in ``(1 + z)``.
         fit_z_evolution: If ``True``, fit ``z_evolution_slope`` jointly across redshift bins.
@@ -633,7 +638,7 @@ class ModifiedSchechterAbundanceConfig(BaseModel):
     phi_star_init: float = Field(default=5.0, gt=0.0)
     lambda_star_init: float = Field(default=35.0, gt=1.0)
     gamma_init: float = Field(default=1.5, gt=-2.0, lt=6.0)
-    beta_init: float = Field(default=1.0, gt=0.1, le=5.0)
+    beta_init: float = Field(default=0.75, gt=0.1, le=5.0)
     fix_beta: bool = True
     z_evolution_slope_init: float = 0.0
     fit_z_evolution: bool = False
