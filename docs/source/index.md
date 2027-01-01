@@ -29,6 +29,8 @@ cosmology/background
 survey/red_sequence
 survey/aperture
 survey/footprint_mask
+selection/single_galaxy_jump_kernel
+selection/random_sky_calibration
 selection/sightline_kernel
 selection/percolation
 selection/richness_correlation
