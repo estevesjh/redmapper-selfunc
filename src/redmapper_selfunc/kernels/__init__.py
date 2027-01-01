@@ -1,4 +1,4 @@
-"""Layer 4 kernels: adaptive-aperture slope, p_mem-invariant response, and Limber projection."""
+"""Layer 2/4 kernels: 3D spatial correlation models, aperture windows, and Limber projection."""
 
 from __future__ import annotations
 
@@ -11,19 +11,61 @@ from redmapper_selfunc.kernels.aperture_window import (
     gl_unit_nodes,
     pmem_color_quadrature,
 )
+from redmapper_selfunc.kernels.correlation_models import (
+    CosmologyDependentCorrelationConfig,
+    ExpPLCorrelationConfig,
+    LineOfSightWindowConfig,
+    MeanSightlineRichnessResult,
+    MeasuredRichnessBiasConfig,
+    PowerLawRichnessBiasConfig,
+    RichnessBiasConfig,
+    RichnessBiasFitResult,
+    SpatialCorrelationModelConfig,
+    TwoCompEmpiricalCorrelationConfig,
+    comoving_virial_exclusion_radius_hiMpc,
+    evaluate_excluded_sphere_fraction,
+    evaluate_los_pair_window,
+    evaluate_los_single_window,
+    evaluate_richness_bias,
+    evaluate_xi_3d_hiMpc,
+    evaluate_xi_cluster_lambda_2h,
+    evaluate_xi_lambda_lambda_lss,
+    fit_shared_richness_bias_from_correlations,
+    predict_mean_sightline_richness,
+)
 from redmapper_selfunc.kernels.limber_projection import (
     annular_auto_integral,
     build_blind_xi_predictor,
 )
 
 __all__ = [
+    "CosmologyDependentCorrelationConfig",
+    "ExpPLCorrelationConfig",
+    "LineOfSightWindowConfig",
+    "MeanSightlineRichnessResult",
+    "MeasuredRichnessBiasConfig",
+    "PowerLawRichnessBiasConfig",
+    "RichnessBiasConfig",
+    "RichnessBiasFitResult",
+    "SpatialCorrelationModelConfig",
+    "TwoCompEmpiricalCorrelationConfig",
     "annular_auto_integral",
     "bin_lob_quadrature",
     "build_blind_xi_predictor",
     "build_lam_rnd_spline",
+    "comoving_virial_exclusion_radius_hiMpc",
     "compute_blind_eta_R_spline",
     "compute_pmem_invariant_kernels",
+    "evaluate_excluded_sphere_fraction",
+    "evaluate_los_pair_window",
+    "evaluate_los_single_window",
+    "evaluate_richness_bias",
+    "evaluate_xi_3d_hiMpc",
+    "evaluate_xi_cluster_lambda_2h",
+    "evaluate_xi_lambda_lambda_lss",
+    "fit_shared_richness_bias_from_correlations",
     "gl_lambda_1h_nodes",
     "gl_unit_nodes",
     "pmem_color_quadrature",
+    "predict_mean_sightline_richness",
 ]

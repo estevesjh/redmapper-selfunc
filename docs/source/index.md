@@ -34,6 +34,7 @@ selection/random_sky_calibration
 selection/sightline_kernel
 selection/percolation
 selection/richness_correlation
+kernels/correlation_models
 kernels/aperture_window
 kernels/limber_projection
 richness_field/annular_density

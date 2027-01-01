@@ -2,11 +2,14 @@
 
 `Python` · `redmapper-selfunc` (`src/redmapper_selfunc/cosmology/background.py`) · `Layer 1: Cosmology` · `~60.1 ms / call (Cannon)`
 
-Provides the flat-$\Lambda$CDM comoving distances $\chi(z)$, linear and nonlinear matter power spectra $P(k, z)$, Tinker (2010) halo bias $b(M, z)$, and linear projected correlation $w_{p,\mathrm{lin}}(R, z)$ consumed by all downstream survey, kernel, and richness-field modules.
+Provides the flat-$\Lambda$CDM comoving distances $\chi(z)$, linear and nonlinear matter power spectra $P(k, z)$, Tinker (2010) halo bias $b(M, z)$, 3D matter correlation $\xi_{\mathrm{mm}}(r, z)$ (`nonlinear` and `linear`), comoving $R_{200\mathrm{m}}(M)$, and linear projected correlation $w_{p,\mathrm{lin}}(R, z)$ consumed by all downstream survey, kernel, and richness-field modules.
+
+> **Fiducial cosmology notice:** Fixed-cosmology calls to `get_cosmology_bundle` or `cosmology_bundle_from_astropy` evaluate `CLensPy` tables in a fixed **fiducial** flat-$\Lambda\mathrm{CDM}$ cosmology. Re-instantiate the bundle live when varying cosmological parameters inside an inference likelihood.
 
 ## Module
 
 - Source: `src/redmapper_selfunc/cosmology/background.py`
+- Key entry points: `get_cosmology_bundle`, `cosmology_bundle_from_astropy`, `CosmologyBundle.xi_mm_3d_hiMpc`, `CosmologyBundle.r200m_comoving_hiMpc`.
 - External library: [`CLensPy`](https://github.com/estevesjh/clenspy) (`ComovingDistance`, `PkGrid`, `BiasModel`, `TwoHaloTerm`). Direct `camb` imports are banned across `src/`.
 
 ## Numerical framework
