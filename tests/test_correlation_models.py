@@ -31,8 +31,11 @@ from redmapper_selfunc.kernels.correlation_models import (
     evaluate_xi_3d_hiMpc,
     evaluate_xi_cluster_lambda_2h,
     evaluate_xi_lambda_lambda_lss,
+    fit_exppl_from_xi_lambda_lambda,
+    fit_satellite_scale_radius_from_inner_xi_cl,
     fit_shared_richness_bias_from_correlations,
     predict_mean_sightline_richness,
+    truncated_nfw_projected_profile,
 )
 from redmapper_selfunc.utils.run_config import CosmologyConfig
 
@@ -44,7 +47,7 @@ from redmapper_selfunc.utils.run_config import CosmologyConfig
 def test_extra_forbid_on_all_correlation_configs() -> None:
     """All correlation, LOS-window, and bias configs must forbid unknown/truth keys."""
     with pytest.raises(ValidationError):
-        LineOfSightWindowConfig.model_validate({"sigma_pi_hiMpc": 80.0, "true_sigma_z": 0.01})
+        LineOfSightWindowConfig.model_validate({"sigma_pi_1w_hiMpc": 60.0, "true_sigma_z": 0.01})
 
     with pytest.raises(ValidationError):
         MeasuredRichnessBiasConfig.model_validate({"b_bar_lambda": 1.6, "M_true": 1e14})
@@ -65,14 +68,14 @@ def test_extra_forbid_on_all_correlation_configs() -> None:
 def test_los_window_and_discriminated_union_validation() -> None:
     """Validate LOS window constraints and discriminated Pydantic unions."""
     with pytest.raises(ValidationError):
-        LineOfSightWindowConfig(window_type="gaussian", sigma_pi_hiMpc=80.0, f_bg_fg=0.2)
+        LineOfSightWindowConfig(window_type="gaussian", sigma_pi_1w_hiMpc=60.0, f_wing=0.2)
 
     with pytest.raises(ValidationError):
         LineOfSightWindowConfig(
             window_type="two_gaussian",
-            sigma_w_core_hiMpc=100.0,
-            sigma_w_bg_fg_hiMpc=50.0,
-            f_bg_fg=0.3,
+            sigma_core_1w_hiMpc=100.0,
+            sigma_wing_1w_hiMpc=50.0,
+            f_wing=0.3,
         )
 
     with pytest.raises(ValidationError):
@@ -102,24 +105,42 @@ def test_los_window_and_discriminated_union_validation() -> None:
 # ---------------------------------------------------------------------------
 
 
-def test_los_windows_normalization_and_variance_halving() -> None:
-    """Pair and single LOS windows integrate to 1 with Var(single) = 0.5 * Var(pair)."""
-    pi_grid = np.linspace(-1200.0, 1200.0, 24001, dtype=np.float64)
-    win_1g = LineOfSightWindowConfig.gaussian(sigma_pi_hiMpc=85.0)
+def test_los_windows_normalization_variance_and_exact_self_convolution() -> None:
+    """Pair window [w_z * w_z] must exactly match numerical self-convolution of w_z."""
+    pi_grid = np.linspace(-1200.0, 1200.0, 12001, dtype=np.float64)
+    dpi = float(pi_grid[1] - pi_grid[0])
+
+    win_1g = LineOfSightWindowConfig.gaussian(sigma_pi_1w_hiMpc=60.0)
     win_2g = LineOfSightWindowConfig.two_gaussian(
-        sigma_w_core_hiMpc=45.0,
-        sigma_w_bg_fg_hiMpc=155.0,
-        f_bg_fg=0.32,
+        sigma_core_1w_hiMpc=32.0,
+        sigma_wing_1w_hiMpc=110.0,
+        f_wing=0.32,
     )
 
+    # Verify exact 3-Gaussian self-convolution components for two_gaussian
+    comps_pair = win_2g.components(single_sightline=False)
+    assert len(comps_pair) == 3
+    assert np.isclose(sum(w for w, _ in comps_pair), 1.0, rtol=1e-14)
+    assert np.isclose(comps_pair[0][0], (1.0 - 0.32) ** 2, rtol=1e-14)
+    assert np.isclose(comps_pair[1][0], 2.0 * 0.32 * (1.0 - 0.32), rtol=1e-14)
+    assert np.isclose(comps_pair[2][0], 0.32 ** 2, rtol=1e-14)
+    assert np.isclose(comps_pair[0][1], np.sqrt(2.0) * 32.0, rtol=1e-14)
+    assert np.isclose(comps_pair[1][1], np.hypot(32.0, 110.0), rtol=1e-14)
+    assert np.isclose(comps_pair[2][1], np.sqrt(2.0) * 110.0, rtol=1e-14)
+
     for win in (win_1g, win_2g):
-        w_pair = evaluate_los_pair_window(pi_grid, win)
         w_single = evaluate_los_single_window(pi_grid, win)
-        assert np.isclose(np.trapezoid(w_pair, pi_grid), 1.0, rtol=1e-6)
+        w_pair = evaluate_los_pair_window(pi_grid, win)
         assert np.isclose(np.trapezoid(w_single, pi_grid), 1.0, rtol=1e-6)
-        var_pair = float(np.trapezoid((pi_grid ** 2) * w_pair, pi_grid))
+        assert np.isclose(np.trapezoid(w_pair, pi_grid), 1.0, rtol=1e-6)
         var_single = float(np.trapezoid((pi_grid ** 2) * w_single, pi_grid))
-        assert np.isclose(var_single, 0.5 * var_pair, rtol=1e-6)
+        var_pair = float(np.trapezoid((pi_grid ** 2) * w_pair, pi_grid))
+        assert np.isclose(var_pair, 2.0 * var_single, rtol=1e-6)
+
+        # Direct numerical self-convolution (w_z * w_z)(pi) must match analytic pair window
+        w_conv = np.convolve(w_single, w_single, mode="same") * dpi
+        core_mask = np.abs(pi_grid) <= 500.0
+        assert np.allclose(w_conv[core_mask], w_pair[core_mask], rtol=1e-5, atol=1e-8)
 
 
 def test_transverse_window_unit_identity_and_excluded_sphere_fraction() -> None:
@@ -136,7 +157,7 @@ def test_transverse_window_unit_identity_and_excluded_sphere_fraction() -> None:
         assert np.allclose(s_val, 1.0, rtol=1e-6, atol=1e-6)
         assert np.allclose(d_val, 1.0, rtol=1e-5, atol=1e-5)
 
-    win = LineOfSightWindowConfig.gaussian(sigma_pi_hiMpc=80.0)
+    win = LineOfSightWindowConfig.gaussian(sigma_pi_1w_hiMpc=58.0)
     i_ex_zero = evaluate_excluded_sphere_fraction(0.0, 0.0, R_ap, 0.0, win)
     assert float(i_ex_zero) == 0.0
 
@@ -167,7 +188,7 @@ def test_cosmology_dependent_astropy_nl_vs_lin_exclusion_and_bias() -> None:
     assert xi_nl_3d[0] > 3.0 * xi_lin_3d[0]  # strong nonlinear enhancement at 0.5 h^-1 Mpc
     assert np.isclose(xi_nl_3d[2], xi_lin_3d[2], rtol=0.15)  # agrees on linear 20 h^-1 Mpc scale
 
-    win = LineOfSightWindowConfig.gaussian(sigma_pi_hiMpc=85.0)
+    win = LineOfSightWindowConfig.gaussian(sigma_pi_1w_hiMpc=60.0)
     bias_meas = MeasuredRichnessBiasConfig(b_bar_lambda=1.60)
     cfg_nl = CosmologyDependentCorrelationConfig.from_astropy(
         planck_cosmo,
@@ -269,9 +290,9 @@ def test_cosmology_dependent_astropy_nl_vs_lin_exclusion_and_bias() -> None:
 def test_cosmology_free_exppl_and_twocomp_zero_cosmology_drift(monkeypatch: pytest.MonkeyPatch) -> None:
     """ExpPL and TwoComp must make zero CLensPy calls and exhibit exact 0.0000 cosmology drift."""
     win_2g = LineOfSightWindowConfig.two_gaussian(
-        sigma_w_core_hiMpc=45.0,
-        sigma_w_bg_fg_hiMpc=150.0,
-        f_bg_fg=0.35,
+        sigma_core_1w_hiMpc=32.0,
+        sigma_wing_1w_hiMpc=105.0,
+        f_wing=0.35,
     )
     exppl_cfg = ExpPLCorrelationConfig(
         amplitude=0.35,
@@ -425,7 +446,7 @@ def test_fit_shared_richness_bias_recovers_truth_joint_and_single() -> None:
         cosmology=cosmo_cfg,
         power_spectrum="nonlinear",
         richness_bias=MeasuredRichnessBiasConfig(b_bar_lambda=b_true),
-        los_window=LineOfSightWindowConfig.gaussian(sigma_pi_hiMpc=85.0),
+        los_window=LineOfSightWindowConfig.gaussian(sigma_pi_1w_hiMpc=60.0),
     )
 
     R_ll = np.array([2.6, 4.0, 6.5, 10.0, 15.0], dtype=np.float64)
@@ -511,3 +532,133 @@ def test_fit_shared_richness_bias_recovers_truth_joint_and_single() -> None:
         cosmo_bundle=bundle,
     )
     assert abs(fit_noisy.b_bar_lambda - b_true) < 3.0 * fit_noisy.b_bar_lambda_err
+
+
+# ---------------------------------------------------------------------------
+# 6. Strictly blind calibration fitters (ExpPL from xi_ll & r_s from inner xi_cl)
+# ---------------------------------------------------------------------------
+
+
+def test_fit_exppl_from_xi_lambda_lambda_recovers_truth_blindly(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Blind ExpPL fitter must recover (amplitude, gamma) from disjoint pairs with zero CLensPy calls."""
+    def _forbid_cosmo(*args: object, **kwargs: object) -> None:
+        raise AssertionError("fit_exppl_from_xi_lambda_lambda must never call CLensPy.")
+
+    monkeypatch.setattr(corr_mod, "get_cosmology_bundle", _forbid_cosmo)
+    monkeypatch.setattr(corr_mod, "cosmology_bundle_from_astropy", _forbid_cosmo)
+
+    win_2g = LineOfSightWindowConfig.two_gaussian(
+        sigma_core_1w_hiMpc=32.0,
+        sigma_wing_1w_hiMpc=105.0,
+        f_wing=0.30,
+    )
+    true_cfg = ExpPLCorrelationConfig(
+        amplitude=0.42,
+        gamma=1.65,
+        r_0_hiMpc=10.0,
+        r_cut_hiMpc=60.0,
+        los_window=win_2g,
+    )
+    R_ap = 1.00
+    z_eff = 0.40
+    # Include two overlapping bins (R <= 2 R_ap) with extreme contamination that MUST be ignored
+    R_all = np.array([0.8, 1.8, 2.5, 3.5, 5.0, 7.5, 11.0, 16.0, 24.0], dtype=np.float64)
+    xi_all = evaluate_xi_lambda_lambda_lss(R_all, np.zeros_like(R_all), R_ap, z_eff, true_cfg)
+    xi_all[:2] += 50.0  # artificial two-disc shot-noise contamination inside 2 R_ap
+    err_all = 0.03 * np.maximum(xi_all, 1e-4)
+
+    fitted = fit_exppl_from_xi_lambda_lambda(
+        R_all, xi_all, err_all, R_ap, z_eff, win_2g, r_0_hiMpc=10.0, r_cut_hiMpc=60.0
+    )
+    assert isinstance(fitted, ExpPLCorrelationConfig)
+    assert np.isclose(fitted.amplitude, true_cfg.amplitude, rtol=1e-5)
+    assert np.isclose(fitted.gamma, true_cfg.gamma, rtol=1e-5)
+    assert fitted.r_0_hiMpc == 10.0 and fitted.r_cut_hiMpc == 60.0
+
+    # Seeded noisy recovery
+    rng = np.random.default_rng(20270102)
+    xi_disjoint = evaluate_xi_lambda_lambda_lss(R_all[2:], np.zeros(len(R_all) - 2), R_ap, z_eff, true_cfg)
+    err_disjoint = 0.02 * xi_disjoint
+    fitted_noisy = fit_exppl_from_xi_lambda_lambda(
+        R_all[2:],
+        xi_disjoint + rng.normal(0.0, err_disjoint),
+        err_disjoint,
+        R_ap,
+        z_eff,
+        win_2g,
+    )
+    assert np.isclose(fitted_noisy.amplitude, true_cfg.amplitude, rtol=0.08)
+    assert np.isclose(fitted_noisy.gamma, true_cfg.gamma, rtol=0.05)
+
+    with pytest.raises(ValueError):
+        fit_exppl_from_xi_lambda_lambda(
+            np.array([0.5, 1.5, 2.5], dtype=np.float64),
+            np.array([1.0, 0.5, 0.2], dtype=np.float64),
+            np.array([0.1, 0.1, 0.1], dtype=np.float64),
+            R_ap_hiMpc=1.0,
+            z_eff=z_eff,
+            los_window=win_2g,
+        )
+
+
+def test_fit_satellite_scale_radius_from_inner_xi_cl_recovers_truth(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Blind 3D-truncated NFW fitter must recover physical r_s and amp_1h with zero halo masses."""
+    def _forbid_cosmo(*args: object, **kwargs: object) -> None:
+        raise AssertionError("fit_satellite_scale_radius_from_inner_xi_cl must never call CLensPy.")
+
+    monkeypatch.setattr(corr_mod, "get_cosmology_bundle", _forbid_cosmo)
+    monkeypatch.setattr(corr_mod, "cosmology_bundle_from_astropy", _forbid_cosmo)
+
+    # Check continuity through x = 1 and exact zero beyond r_trunc
+    r_chk = np.array([0.05, 0.21999, 0.22, 0.22001, 0.60, 1.40, 1.80], dtype=np.float64)
+    prof = truncated_nfw_projected_profile(r_chk, r_s_phys_hiMpc=0.22, r_trunc_phys_hiMpc=1.40)
+    assert np.all(np.isfinite(prof))
+    assert prof[0] > prof[1] > prof[2] > prof[3] > prof[4] > 0.0
+    assert np.isclose(prof[1], prof[2], rtol=1e-3)
+    assert np.isclose(prof[3], prof[2], rtol=1e-3)
+    assert prof[5] == 0.0 and prof[6] == 0.0
+
+    z_eff = 0.40
+    R_lam = 1.12  # comoving h^-1 Mpc -> R_lam_phys = 0.80 h^-1 Mpc
+    r_trunc_phys = 1.40
+    rs_true = 0.22
+    amp_true = 12.5
+
+    # Include outer 2-halo bins (R > R_lam) that MUST be ignored by the inner-core fitter
+    R_com = np.array([0.08, 0.14, 0.22, 0.34, 0.50, 0.72, 0.98, 1.80, 3.00], dtype=np.float64)
+    R_phys = R_com / (1.0 + z_eff)
+    xi_true = amp_true * truncated_nfw_projected_profile(R_phys, rs_true, r_trunc_phys)
+    xi_true[R_com > R_lam] = 5.0  # artificial outer 2-halo plateau that must not bias fit
+    xi_err = 0.03 * np.maximum(xi_true, 0.1)
+
+    rs_fit, amp_fit, chi2_red = fit_satellite_scale_radius_from_inner_xi_cl(
+        R_com,
+        xi_true,
+        xi_err,
+        R_lam_hiMpc=R_lam,
+        r_trunc_phys_hiMpc=r_trunc_phys,
+        z_eff=z_eff,
+    )
+    assert np.isclose(rs_fit, rs_true, rtol=1e-5)
+    assert np.isclose(amp_fit, amp_true, rtol=1e-5)
+    assert chi2_red < 1e-12
+
+    # Seeded noisy recovery with default r_trunc_phys_hiMpc=None
+    rng = np.random.default_rng(20270103)
+    r_trunc_default = 2.0 * R_lam / (1.0 + z_eff)
+    xi_inner = amp_true * truncated_nfw_projected_profile(R_phys[:7], rs_true, r_trunc_default)
+    err_inner = 0.03 * xi_inner
+    rs_noisy, amp_noisy, chi2_noisy = fit_satellite_scale_radius_from_inner_xi_cl(
+        R_com[:7],
+        xi_inner + rng.normal(0.0, err_inner),
+        err_inner,
+        R_lam_hiMpc=R_lam,
+        z_eff=z_eff,
+    )
+    assert np.isclose(rs_noisy, rs_true, rtol=0.12)
+    assert np.isclose(amp_noisy, amp_true, rtol=0.15)
+    assert 0.0 < chi2_noisy < 5.0
