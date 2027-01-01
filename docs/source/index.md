@@ -29,6 +29,7 @@ cosmology/background
 survey/red_sequence
 survey/aperture
 survey/footprint_mask
+selection/sightline_distributions
 selection/sightline_kernel
 selection/percolation
 selection/richness_correlation
