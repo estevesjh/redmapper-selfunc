@@ -4,8 +4,10 @@ Provides four physically grounded conditional sightline richness distribution fa
 behind a single strictly blind Layer 3 interface:
 
 1. ``cox_levy_lognormal``: Paper I default Cox-Levy model combining a discrete
-   single-galaxy jump PMF ``p_1g(w)``, a tempered-stable or tempered-Gamma
-   galaxy-group jump measure, and Log-Normal large-scale structure variance
+   single-galaxy jump PMF ``p_1g(w)``, a unified tempered-stable / tempered-Gamma
+   galaxy-group jump measure ``nu_grp(dw) ~ w^(alpha_grp - 1) exp(-w / w_star_grp) dw``
+   on ``alpha_grp in (-0.75, 4.0]`` (with optional lower/upper truncation
+   ``w_min_grp``, ``w_max_grp``), and Log-Normal large-scale structure variance
    ``sigma_lss_sq``, evaluated via 1D FFT (``irfft``) and Gauss-Hermite quadrature.
 2. ``compound_negative_binomial``: First-principles counts-in-cells model combining
    ``p_1g(w)`` with a galaxy-group weight kernel (``tempered_gamma`` under Bayesian
@@ -60,7 +62,7 @@ def _gauss_hermite_nodes(n_nodes: int) -> tuple[FloatArray, FloatArray]:
     return z_q, p_q
 
 
-@functools.lru_cache(maxsize=4)
+@functools.lru_cache(maxsize=8)
 def _gauss_legendre_01(n_nodes: int) -> tuple[FloatArray, FloatArray]:
     """Return Gauss-Legendre nodes and weights mapped onto ``[0, 1]``."""
     x_gl, w_gl = np.polynomial.legendre.leggauss(n_nodes)
@@ -93,41 +95,202 @@ def _validate_p1g_pair(
         raise ValueError("p_1g_weights must place positive probability mass on w > 0")
 
 
+def discrete_tempered_group_jump_weights(
+    dx: float,
+    n_fft: int,
+    alpha_grp: float,
+    w_star_grp: float,
+    *,
+    w_min_grp: float | None = None,
+    w_max_grp: float | None = None,
+) -> FloatArray:
+    """Build cell-integrated discrete galaxy-group Levy weights normalized to unit richness.
+
+    Follows the canonical Step 1 Levy jump-measure convention
+    ``nu_grp(dw) ~ w^(alpha_grp - 1) exp(-w / w_star_grp) dw`` on
+    ``alpha_grp in (-0.75, 4.0]``:
+
+    - ``alpha_grp > 0``: tempered Gamma jump kernel integrated analytically with
+      ``scipy.special.gammainc`` across each cell (using the exact matching richness-mass
+      integral on any cell touching ``w = 0`` for smooth continuity across ``alpha_grp = 0``).
+    - ``-0.75 < alpha_grp <= 0``: tempered stable jump kernel (stability index
+      ``-alpha_grp``) integrated across each cell via 8-node Gauss-Legendre quadrature
+      (using the analytic power-law substitution on any cell touching ``w = 0``).
+
+    When untruncated, the continuous effective group weight satisfies
+    ``w_eff,grp = (alpha_grp + 1) * w_star_grp`` across both regimes. Optional lower
+    (``w_min_grp``) and upper (``w_max_grp``, e.g. ``w <= lambda_h`` under richest-first
+    percolation) cutoffs truncate the measure strictly to ``[w_min_grp, w_max_grp]``.
+
+    Args:
+        dx: Uniform FFT grid spacing ``Delta lambda > 0``.
+        n_fft: Full 1D FFT grid length (integer ``>= 4``).
+        alpha_grp: Canonical Levy power-law index in ``(-0.75, 4.0]``.
+        w_star_grp: Exponential tempering scale ``w_{*,grp} > 0``.
+        w_min_grp: Optional lower truncation weight ``>= 0``.
+        w_max_grp: Optional upper truncation weight ``> 0`` (must exceed ``w_min_grp``).
+
+    Returns:
+        Array ``nu_unit`` of shape ``(n_fft,)`` with ``nu_unit[0] == 0.0``,
+        ``nu_unit >= 0.0``, and ``sum_k (k * dx) * nu_unit[k] == 1.0``.
+
+    Raises:
+        ValueError: If arguments violate domain bounds or yield zero active mass.
+    """
+    if not (math.isfinite(dx) and dx > 0.0):
+        raise ValueError(f"dx must be finite and positive, got {dx}")
+    if n_fft < 4:
+        raise ValueError(f"n_fft must be >= 4, got {n_fft}")
+    if not (math.isfinite(alpha_grp) and -0.75 < alpha_grp <= 4.0):
+        raise ValueError(f"alpha_grp must lie in (-0.75, 4.0], got {alpha_grp}")
+    if not (math.isfinite(w_star_grp) and w_star_grp > 0.0):
+        raise ValueError(f"w_star_grp must be finite and positive, got {w_star_grp}")
+
+    lo_bound = 0.0 if w_min_grp is None else float(w_min_grp)
+    if not (math.isfinite(lo_bound) and lo_bound >= 0.0):
+        raise ValueError(f"w_min_grp must be finite and non-negative, got {w_min_grp}")
+
+    grid_hi = (float(n_fft) - 0.5) * dx
+    if w_max_grp is not None:
+        if not (math.isfinite(w_max_grp) and w_max_grp > 0.0):
+            raise ValueError(f"w_max_grp must be finite and positive, got {w_max_grp}")
+        if w_max_grp <= lo_bound:
+            raise ValueError(f"w_max_grp ({w_max_grp}) must exceed w_min_grp ({lo_bound})")
+        hi_bound = min(float(w_max_grp), grid_hi)
+    else:
+        hi_bound = grid_hi
+
+    if hi_bound <= lo_bound:
+        raise ValueError(f"Empty truncation interval [{lo_bound}, {hi_bound}] on FFT grid")
+
+    xk = np.arange(1, n_fft, dtype=np.float64) * dx
+    edges_hi = (np.arange(1, n_fft, dtype=np.float64) + 0.5) * dx
+    edges_lo = np.empty_like(edges_hi)
+    edges_lo[0] = 0.0
+    edges_lo[1:] = edges_hi[:-1]
+
+    cell_lo = np.maximum(edges_lo, lo_bound)
+    cell_hi = np.minimum(edges_hi, hi_bound)
+    active = cell_hi > cell_lo
+    if not np.any(active):
+        raise ValueError(
+            f"No active FFT cells inside [{lo_bound}, {hi_bound}] with dx={dx}, n_fft={n_fft}"
+        )
+
+    nu_raw = np.zeros(n_fft - 1, dtype=np.float64)
+    pos = active & (cell_lo > 0.0)
+    zero = active & (cell_lo <= 0.0)
+
+    if alpha_grp > 0.0:
+        if np.any(pos):
+            nu_raw[pos] = np.maximum(
+                gammainc(alpha_grp, cell_hi[pos] / w_star_grp)
+                - gammainc(alpha_grp, cell_lo[pos] / w_star_grp),
+                0.0,
+            )
+        if np.any(zero):
+            # Exact matching scale with gammainc(alpha_grp):
+            # int_0^hi w^alpha exp(-w/w*) dw / (Gamma(alpha) w*^alpha) = alpha * w* * gammainc(alpha+1, hi/w*)
+            nu_raw[zero] = (
+                alpha_grp * w_star_grp * gammainc(alpha_grp + 1.0, cell_hi[zero] / w_star_grp)
+            ) / xk[zero]
+    else:
+        u_01, w_01 = _gauss_legendre_01(8)
+        if np.any(pos):
+            lo_p = cell_lo[pos, None]
+            hi_p = cell_hi[pos, None]
+            w_q = lo_p + (hi_p - lo_p) * u_01[None, :]
+            nu_raw[pos] = (hi_p[:, 0] - lo_p[:, 0]) * np.sum(
+                w_01[None, :] * np.power(w_q, alpha_grp - 1.0) * np.exp(-w_q / w_star_grp),
+                axis=1,
+            )
+        if np.any(zero):
+            ap1 = alpha_grp + 1.0
+            hi_z = cell_hi[zero, None]
+            w_z = hi_z * np.power(u_01[None, :], 1.0 / ap1)
+            m_z = (np.power(hi_z[:, 0], ap1) / ap1) * np.sum(
+                w_01[None, :] * np.exp(-w_z / w_star_grp),
+                axis=1,
+            )
+            nu_raw[zero] = m_z / xk[zero]
+
+    richness_norm = float(np.sum(xk * nu_raw))
+    if not (math.isfinite(richness_norm) and richness_norm > 0.0):
+        raise ValueError(
+            f"Galaxy-group jump measure normalization collapsed (alpha_grp={alpha_grp}, "
+            f"w_star_grp={w_star_grp}, w_min_grp={w_min_grp}, w_max_grp={w_max_grp})"
+        )
+
+    nu_unit = np.zeros(n_fft, dtype=np.float64)
+    nu_unit[1:] = nu_raw / richness_norm
+    return nu_unit
+
+
 @dataclass(config=_CONFIG_STRICT)
 class CoxLevyLogNormalKernelConfig:
     """Configuration for the Paper I Cox-Levy + Log-Normal LSS sightline distribution.
 
+    Uses the canonical Step 1 Levy jump-measure convention
+    ``nu_grp(dw) ~ w^(alpha_grp - 1) exp(-w / w_star_grp) dw`` on
+    ``alpha_grp in (-0.75, 4.0]``: ``-0.75 < alpha_grp <= 0`` is tempered stable
+    (stability index ``-alpha_grp``) and ``alpha_grp > 0`` is tempered Gamma
+    (shape ``alpha_grp``), with untruncated effective weight
+    ``w_eff,grp = (alpha_grp + 1) * w_star_grp``.
+
     Attributes:
         kernel_type: Discriminator tag (``"cox_levy_lognormal"``).
         f_1g: Fraction of mean sightline richness ``mu_2h`` carried by single-galaxy halos.
-        group_kernel_type: Galaxy-group jump measure (``"tempered_stable"`` or ``"tempered_gamma"``).
-        alpha_grp: Power-law index of the galaxy-group jump kernel. For ``tempered_stable``,
-            satisfies ``0 < alpha_grp < 1`` with Levy density ``w^(-1 - alpha_grp) exp(-w / w_star_grp)``.
-            For ``tempered_gamma``, satisfies ``alpha_grp < 1`` with Gamma shape ``a_grp = 1 - alpha_grp``.
+        alpha_grp: Canonical Levy power-law index in ``(-0.75, 4.0]`` (``<= 0`` tempered
+            stable; ``> 0`` tempered Gamma).
         w_star_grp: Exponential tempering scale ``w_{*,grp}`` of galaxy-group jumps.
         sigma_lss_sq: Log-Normal large-scale structure variance ``sigma_lss^2``.
+        group_kernel_type: Optional regime assertion (``"auto"`` infers from the sign of
+            ``alpha_grp``; ``"tempered_stable"`` enforces ``alpha_grp <= 0``;
+            ``"tempered_gamma"`` enforces ``alpha_grp > 0``).
         p_1g_grid: Optional discrete jump-weight grid for single-galaxy halos ``p_1g(w)``.
         p_1g_weights: Optional discrete probabilities matching ``p_1g_grid``.
         n_gh_nodes: Number of Gauss-Hermite quadrature nodes for Log-Normal LSS integration.
-        w_min_grp: Optional lower weight truncation for ``tempered_gamma`` galaxy-group jumps.
+        w_min_grp: Optional lower weight truncation ``w_min_grp >= 0`` on ``nu_grp``.
+        w_max_grp: Optional upper rank truncation ``w_max_grp > 0`` on ``nu_grp`` (e.g.
+            ``w <= lambda_h`` in richest-first percolation mode).
     """
 
     kernel_type: Literal["cox_levy_lognormal"] = "cox_levy_lognormal"
     f_1g: float = Field(default=0.75, ge=0.0, le=1.0)
-    group_kernel_type: Literal["tempered_stable", "tempered_gamma"] = "tempered_stable"
-    alpha_grp: float = Field(default=0.50, lt=1.0)
+    alpha_grp: float = Field(default=-0.50, gt=-0.75, le=4.0)
     w_star_grp: float = Field(default=4.0, gt=0.0)
     sigma_lss_sq: float = Field(default=0.10, ge=0.0)
+    group_kernel_type: Literal["auto", "tempered_stable", "tempered_gamma"] = "auto"
     p_1g_grid: list[float] | None = None
     p_1g_weights: list[float] | None = None
     n_gh_nodes: int = Field(default=32, ge=8, le=128)
-    w_min_grp: float = Field(default=0.0, ge=0.0)
+    w_min_grp: float | None = Field(default=None, ge=0.0)
+    w_max_grp: float | None = Field(default=None, gt=0.0)
+
+    @property
+    def resolved_group_regime(self) -> Literal["tempered_stable", "tempered_gamma"]:
+        """Return active galaxy-group regime inferred from the canonical sign of ``alpha_grp``."""
+        return "tempered_stable" if self.alpha_grp <= 0.0 else "tempered_gamma"
 
     @model_validator(mode="after")
     def _validate_parameters(self) -> CoxLevyLogNormalKernelConfig:
-        if self.group_kernel_type == "tempered_stable" and self.alpha_grp <= 0.0:
+        if self.group_kernel_type == "tempered_stable" and self.alpha_grp > 0.0:
             raise ValueError(
-                f"tempered_stable requires 0 < alpha_grp < 1, got alpha_grp={self.alpha_grp}"
+                f"Canonical tempered_stable regime requires -0.75 < alpha_grp <= 0.0, "
+                f"got alpha_grp={self.alpha_grp}"
+            )
+        if self.group_kernel_type == "tempered_gamma" and self.alpha_grp <= 0.0:
+            raise ValueError(
+                f"Canonical tempered_gamma regime requires 0.0 < alpha_grp <= 4.0, "
+                f"got alpha_grp={self.alpha_grp}"
+            )
+        if (
+            self.w_max_grp is not None
+            and self.w_min_grp is not None
+            and self.w_max_grp <= self.w_min_grp
+        ):
+            raise ValueError(
+                f"w_max_grp ({self.w_max_grp}) must exceed w_min_grp ({self.w_min_grp})"
             )
         _validate_p1g_pair(self.p_1g_grid, self.p_1g_weights)
         return self
@@ -331,7 +494,7 @@ class SightlineDistributionResult:
         grid_lambda: Uniform non-negative richness evaluation grid starting at 0.
         pdf: Continuous probability density ``P(lambda_2h)`` evaluated on ``grid_lambda``.
         cdf: Cumulative distribution function ``P(lambda_2h <= x)`` on ``grid_lambda``.
-        survival: Upper-tail probability ``P(lambda_2h >= x)`` on ``grid_lambda``.
+        upper_tail: Upper-tail exceedance probability ``P(lambda_2h >= x)`` on ``grid_lambda``.
         mean: Exact analytical mean ``E[lambda_2h]``.
         variance: Exact analytical variance ``Var(lambda_2h)``.
         dispersion_D_lambda: Sightline richness dispersion ``D_lambda = Var(lambda_2h) / mean``.
@@ -344,7 +507,7 @@ class SightlineDistributionResult:
     grid_lambda: FloatArray
     pdf: FloatArray
     cdf: FloatArray
-    survival: FloatArray
+    upper_tail: FloatArray
     mean: float
     variance: float
     dispersion_D_lambda: float
@@ -352,8 +515,8 @@ class SightlineDistributionResult:
     kernel_type: SightlineKernelType
     zero_atom_mass: float = 0.0
 
-    def survival_at(self, x: FloatArray | float) -> FloatArray:
-        """Vectorized linear interpolation of upper-tail probability ``P(lambda_2h >= x)``.
+    def exceedance_at(self, x: FloatArray | float) -> FloatArray:
+        """Vectorized linear interpolation of upper-tail exceedance ``P(lambda_2h >= x)``.
 
         Args:
             x: Richness threshold(s) at which to evaluate ``P(lambda_2h >= x)``.
@@ -363,7 +526,7 @@ class SightlineDistributionResult:
             0 above the grid ceiling).
         """
         x_arr = np.asarray(x, dtype=np.float64)
-        vals = np.interp(x_arr, self.grid_lambda, self.survival, left=1.0, right=0.0)
+        vals = np.interp(x_arr, self.grid_lambda, self.upper_tail, left=1.0, right=0.0)
         return np.asarray(np.clip(vals, 0.0, 1.0), dtype=np.float64)
 
     def pdf_at(self, x: FloatArray | float) -> FloatArray:
@@ -534,15 +697,18 @@ def _evaluate_cox_levy_lognormal(
         sig_nodes = p_gh > 1e-12
         g_eff = float(np.max(g_gh[sig_nodes])) if np.any(sig_nodes) else float(np.max(g_gh))
     else:
-        z_gh = np.array([0.0], dtype=np.float64)
         p_gh = np.array([1.0], dtype=np.float64)
         g_gh = np.array([1.0], dtype=np.float64)
         g_eff = 1.0
 
-    k2_est = 0.6 * mu_1g + (2.0 - cfg.alpha_grp) * mu_grp * cfg.w_star_grp
+    w_eff_grp_est = (cfg.alpha_grp + 1.0) * cfg.w_star_grp
+    if cfg.w_max_grp is not None:
+        w_eff_grp_est = min(w_eff_grp_est, cfg.w_max_grp)
+    var_1h_est = 0.6 * mu_1g + w_eff_grp_est * mu_grp
+    tail_scale = cfg.w_star_grp if cfg.w_max_grp is None else min(cfg.w_star_grp, cfg.w_max_grp)
     l_safe = max(
         60.0,
-        g_eff * mu_2h + 15.0 * math.sqrt(max(g_eff * k2_est, 1.0)) + 25.0 * cfg.w_star_grp,
+        g_eff * mu_2h + 15.0 * math.sqrt(max(g_eff * var_1h_est, 1.0)) + 25.0 * tail_scale,
     )
     if lambda_max is not None:
         l_safe = max(l_safe, lambda_max)
@@ -557,36 +723,24 @@ def _evaluate_cox_levy_lognormal(
         nbar_1g = mu_1g / m1_1g
         nu_1g = nbar_1g * pmf_1g
 
-    # Galaxy-group Levy measure nu_grp[j] on j >= 1
+    # Canonical cell-integrated galaxy-group Levy measure nu_grp[j] on j >= 1
     nu_grp: FloatArray = np.zeros(n_fft, dtype=np.float64)
     if mu_grp > 0.0:
-        if cfg.group_kernel_type == "tempered_stable":
-            edges_hi = (np.arange(1, n_fft, dtype=np.float64) + 0.5) * d_lambda
-            edges_lo = np.empty_like(edges_hi)
-            edges_lo[0] = 0.0
-            edges_lo[1:] = edges_hi[:-1]
-            a_mass = 1.0 - cfg.alpha_grp
-            mass_j = np.maximum(
-                gammainc(a_mass, edges_hi / cfg.w_star_grp)
-                - gammainc(a_mass, edges_lo / cfg.w_star_grp),
-                0.0,
-            )
-            mass_j *= mu_grp / float(np.sum(mass_j))
-            nu_grp[1:] = mass_j / grid[1:]
-        else:
-            a_grp = 1.0 - cfg.alpha_grp
-            pmf_grp = _build_tempered_gamma_pmf(
-                n_fft, d_lambda, a_grp, cfg.w_star_grp, w_min=cfg.w_min_grp
-            )
-            m1_grp = float(np.sum(grid * pmf_grp))
-            nbar_grp = mu_grp / m1_grp
-            nu_grp = nbar_grp * pmf_grp
+        nu_unit = discrete_tempered_group_jump_weights(
+            d_lambda,
+            n_fft,
+            cfg.alpha_grp,
+            cfg.w_star_grp,
+            w_min_grp=cfg.w_min_grp,
+            w_max_grp=cfg.w_max_grp,
+        )
+        nu_grp = mu_grp * nu_unit
 
     nu_tot = nu_1g + nu_grp
-    psi_tot = np.fft.rfft(nu_tot) - float(np.sum(nu_tot))
+    log_cf_tot = np.fft.rfft(nu_tot) - float(np.sum(nu_tot))
 
     # Gauss-Hermite mixture over Log-Normal LSS realization G
-    phi_tot = np.sum(p_gh[:, None] * np.exp(g_gh[:, None] * psi_tot[None, :]), axis=0)
+    phi_tot = np.sum(p_gh[:, None] * np.exp(g_gh[:, None] * log_cf_tot[None, :]), axis=0)
     pmf = np.fft.irfft(phi_tot, n=n_fft)
     norm_raw = float(np.sum(pmf))
     if not (math.isfinite(norm_raw) and abs(norm_raw - 1.0) < 1e-4):
@@ -594,17 +748,17 @@ def _evaluate_cox_levy_lognormal(
     pmf = np.maximum(pmf, 0.0)
     pmf /= float(np.sum(pmf))
 
-    # Exact analytical cumulants of the discrete Levy measure + Log-Normal LSS field
-    k1 = float(np.sum(grid * nu_tot))
-    k2 = float(np.sum((grid**2) * nu_tot))
-    k3 = float(np.sum((grid**3) * nu_tot))
+    # Exact analytical moments of the discrete (possibly truncated) Levy measure + Log-Normal LSS
+    m1_1h = float(np.sum(grid * nu_tot))
+    var_1h = float(np.sum((grid**2) * nu_tot))
+    mu3_1h = float(np.sum((grid**3) * nu_tot))
     s2 = cfg.sigma_lss_sq
-    mean_exact = k1
-    var_exact = k2 + s2 * (k1**2)
-    mu3_exact = k3 + 3.0 * s2 * k1 * k2 + (s2**3 + 3.0 * s2 * s2) * (k1**3)
+    mean_exact = m1_1h
+    var_exact = var_1h + s2 * (m1_1h**2)
+    mu3_exact = mu3_1h + 3.0 * s2 * m1_1h * var_1h + (s2**3 + 3.0 * s2 * s2) * (m1_1h**3)
 
     cdf_full = np.clip(np.cumsum(pmf), 0.0, 1.0)
-    surv_full = np.clip(np.cumsum(pmf[::-1])[::-1], 0.0, 1.0)
+    upper_tail_full = np.clip(np.cumsum(pmf[::-1])[::-1], 0.0, 1.0)
     pdf_full = pmf / d_lambda
 
     if lambda_max is not None:
@@ -612,13 +766,13 @@ def _evaluate_cox_levy_lognormal(
         grid = grid[:n_out]
         pdf_full = pdf_full[:n_out]
         cdf_full = cdf_full[:n_out]
-        surv_full = surv_full[:n_out]
+        upper_tail_full = upper_tail_full[:n_out]
 
     return SightlineDistributionResult(
         grid_lambda=grid,
         pdf=pdf_full,
         cdf=cdf_full,
-        survival=surv_full,
+        upper_tail=upper_tail_full,
         mean=mean_exact,
         variance=var_exact,
         dispersion_D_lambda=var_exact / mean_exact,
@@ -671,7 +825,7 @@ def _evaluate_compound_negative_binomial(
     pmf = np.maximum(pmf, 0.0)
     pmf /= float(np.sum(pmf))
 
-    # Exact analytical cumulants of Compound Negative Binomial
+    # Exact analytical central moments of Compound Negative Binomial
     mean_exact = nbar_2h * m1
     var_exact = nbar_2h * m2 + xi * (mean_exact**2)
     mu3_exact = (
@@ -681,7 +835,7 @@ def _evaluate_compound_negative_binomial(
     )
 
     cdf_full = np.clip(np.cumsum(pmf), 0.0, 1.0)
-    surv_full = np.clip(np.cumsum(pmf[::-1])[::-1], 0.0, 1.0)
+    upper_tail_full = np.clip(np.cumsum(pmf[::-1])[::-1], 0.0, 1.0)
     pdf_full = pmf / d_lambda
 
     if lambda_max is not None:
@@ -689,13 +843,13 @@ def _evaluate_compound_negative_binomial(
         grid = grid[:n_out]
         pdf_full = pdf_full[:n_out]
         cdf_full = cdf_full[:n_out]
-        surv_full = surv_full[:n_out]
+        upper_tail_full = upper_tail_full[:n_out]
 
     return SightlineDistributionResult(
         grid_lambda=grid,
         pdf=pdf_full,
         cdf=cdf_full,
-        survival=surv_full,
+        upper_tail=upper_tail_full,
         mean=mean_exact,
         variance=var_exact,
         dispersion_D_lambda=var_exact / mean_exact,
@@ -763,15 +917,15 @@ def _evaluate_offset_lognormal(
     z = (np.log(y) - mu_0) / s
     z0_mass = math.exp(lp0)
     pdf = np.exp(-0.5 * z * z) / (y * math.sqrt(2.0 * math.pi) * s * z0_mass)
-    survival = np.clip(np.asarray(ndtr(-z), dtype=np.float64) / z0_mass, 0.0, 1.0)
-    survival[0] = 1.0
-    cdf = np.clip(1.0 - survival, 0.0, 1.0)
+    upper_tail = np.clip(np.asarray(ndtr(-z), dtype=np.float64) / z0_mass, 0.0, 1.0)
+    upper_tail[0] = 1.0
+    cdf = np.clip(1.0 - upper_tail, 0.0, 1.0)
 
     return SightlineDistributionResult(
         grid_lambda=grid,
         pdf=pdf,
         cdf=cdf,
-        survival=survival,
+        upper_tail=upper_tail,
         mean=mean_exact,
         variance=var_exact,
         dispersion_D_lambda=var_exact / mean_exact,
@@ -796,7 +950,7 @@ def _emg_pdf_untruncated(x: FloatArray, mu_g: float, sig_g: float, tau: float) -
     return np.maximum(out, 0.0)
 
 
-def _emg_survival_untruncated(x: FloatArray, mu_g: float, sig_g: float, tau: float) -> FloatArray:
+def _emg_upper_tail_untruncated(x: FloatArray, mu_g: float, sig_g: float, tau: float) -> FloatArray:
     """Overflow-safe untruncated EMG upper-tail probability ``P(X >= x)``."""
     z = (x - mu_g) / sig_g
     u = (mu_g + tau * sig_g * sig_g - x) / (_SQRT2 * sig_g)
@@ -902,20 +1056,20 @@ def _evaluate_emg_or_exponential(
 
         above = grid >= lam_0
         pdf = np.where(above, one_m_f0 * tau * np.exp(-tau * np.maximum(grid - lam_0, 0.0)), 0.0)
-        survival = np.where(
+        upper_tail = np.where(
             above,
             one_m_f0 * np.exp(-tau * np.maximum(grid - lam_0, 0.0)),
             one_m_f0,
         )
-        survival[0] = 1.0
-        cdf = np.clip(1.0 - survival, 0.0, 1.0)
+        upper_tail[0] = 1.0
+        cdf = np.clip(1.0 - upper_tail, 0.0, 1.0)
         cdf[0] = f0
 
         return SightlineDistributionResult(
             grid_lambda=grid,
             pdf=pdf,
             cdf=cdf,
-            survival=survival,
+            upper_tail=upper_tail,
             mean=mean_exact,
             variance=var_exact,
             dispersion_D_lambda=var_exact / mean_exact,
@@ -954,16 +1108,16 @@ def _evaluate_emg_or_exponential(
     grid = np.arange(n_grid, dtype=np.float64) * d_lambda
 
     pdf = _emg_pdf_untruncated(grid, mu_g, sig_g, tau) / norm_factor
-    survival = np.clip(_emg_survival_untruncated(grid, mu_g, sig_g, tau) / norm_factor, 0.0, 1.0)
+    upper_tail = np.clip(_emg_upper_tail_untruncated(grid, mu_g, sig_g, tau) / norm_factor, 0.0, 1.0)
     if cfg.truncate_zero:
-        survival[0] = 1.0
-    cdf = np.clip(1.0 - survival, 0.0, 1.0)
+        upper_tail[0] = 1.0
+    cdf = np.clip(1.0 - upper_tail, 0.0, 1.0)
 
     return SightlineDistributionResult(
         grid_lambda=grid,
         pdf=pdf,
         cdf=cdf,
-        survival=survival,
+        upper_tail=upper_tail,
         mean=mean_exact,
         variance=var_exact,
         dispersion_D_lambda=var_exact / mean_exact,
@@ -993,7 +1147,7 @@ def evaluate_sightline_distribution(
 
     Returns:
         ``SightlineDistributionResult`` containing ``grid_lambda``, ``pdf``, ``cdf``,
-        ``survival``, exact analytical moments, and fast interpolation helpers.
+        ``upper_tail``, exact analytical moments, and fast interpolation helpers.
 
     Raises:
         ValueError: If ``mu_2h <= 0``, ``d_lambda <= 0``, or ``lambda_max <= 0``.
