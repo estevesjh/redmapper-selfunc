@@ -12,22 +12,23 @@ Computes the blind, zero-parameter neighbor overlap attenuation on both host mem
 
 ### Blind encounter rate in color-stretch volume
 
-Using the standalone Fisher coordinate $s(z)$ from `survey/color_coordinate.py`, the comoving line-of-sight element is $\mathrm{d}\chi = (\mathrm{d}\chi/\mathrm{d}z)\,\sigma_c(z)\,\mathrm{d}(\Delta s)$. The differential encounter rate of candidate neighbors with richness $\lambda_b$ at physical transverse separation $R_b$ and color-stretch offset $\Delta s = s(z_b) - s(z_h)$ is
+Using the standalone Fisher coordinate $s(z)$ from `survey/color_coordinate.py`, the comoving line-of-sight element is $\mathrm{d}\chi = (\mathrm{d}\chi/\mathrm{d}z)\,\sigma_c(z)\,\mathrm{d}|\Delta s|$. The differential encounter rate of candidate neighbors with logarithmic comoving abundance $\phi_{\mathrm{ob}}(\ln\lambda_b, z) \equiv \mathrm{d}n_{\mathrm{ob}} / \mathrm{d}\ln\lambda_b$ in $(h^{-1}\,\mathrm{Mpc})^{-3}$ at physical transverse separation $R_b$ (comoving area $2\pi (1 + z)^2 R_b\,\mathrm{d}R_b$) and symmetric color-stretch offset $\pm|\Delta s|$ is
 
 $$
 \begin{aligned}
 \mathrm{d}\mathcal{R}
-&= \phi_{\mathrm{ob}}(\lambda_b, z)\,\mathrm{d}\lambda_b\,
-   2\pi R_b\,\mathrm{d}R_b\,
+&= 2\,\phi_{\mathrm{ob}}(\ln\lambda_b, z)\,\mathrm{d}\ln\lambda_b\,
+   2\pi (1 + z)^2 R_b\,\mathrm{d}R_b \\
+&\quad \times
    \frac{\mathrm{d}\chi}{\mathrm{d}z}\,
-   \sigma_c(z)\,\mathrm{d}(\Delta s) \\
+   \sigma_c(z)\,\mathrm{d}|\Delta s| \\
 &\quad \times
    \bigl[1 + \xi_{cc}(r \mid \lambda_h, \lambda_b, z)\bigr]\,
    \mathbf{1}(r_{\mathrm{3D}} \ge r_{\mathrm{excl}}),
 \end{aligned}
 $$
 
-driven strictly by the observed candidate abundance $\phi_{\mathrm{ob}}(\lambda_b, z)$ and either the cosmology-free exponentially cut power law (`cosmology_free_exppl`, zero cosmological drift) or `CLensPy`'s nonlinear matter correlation and abundance-matched Tinker bias (`cosmology_dependent`).
+where the leading factor of $2$ accounts for both $\pm|\Delta s|$ sides along the line of sight. The encounter clustering backend is either the empirical exponentially cut power law (`cosmology_free_exppl`) or `CLensPy`'s nonlinear matter correlation and abundance-matched Tinker bias (`cosmology_dependent`). In `clustering_mode="cosmology_free_exppl"`, the operator avoids $P(k)$, $S_8$, the halo mass function, and halo bias completely; omitting `dchi_dz_hiMpc` uses a fixed flat $\Omega_{m,0} = 0.30$ geometric distance conversion for $\mathrm{d}\chi/\mathrm{d}z$, and supplying `dchi_dz_hiMpc` explicitly removes even that fixed geometric distance default.
 
 ### Redshift-invariant shared color overlap
 
@@ -75,12 +76,16 @@ Single-encounter fractional losses $d = f_{\mathrm{tr}}(R_b)\,g_{\mathrm{col}}(\
 
 For rich hosts ($\lambda_h \gtrsim 30$), `percolation` produces strictly smaller mean 1-halo loss than `pass2` because only rarer, richer neighbors ($\lambda_b > \lambda_h$) can mask the host's members.
 
+### Scope boundary
+
+In `percolation` mode, this operator retains poorer companions ($w \le \lambda_h$) untempered while truncating outranked companions above $\lambda_h$ (enforcing $w \le \lambda_h$ via `w_max_grp` in `CoxLevyLogNormalKernelConfig`), and applies richer-neighbor two-disc cross-retention $Q_{\mathrm{2h}}$ to $\lambda_{\mathrm{2h}}$ alongside multiplicative $(1 - p_{\mathrm{mem},b})$ masking and BCG completeness $C_{\mathrm{perc\text{-}cen}}$ on $\lambda_{\mathrm{1h}}$. Optical mis-centering onto projected interlopers contributes an additional $\lambda_{\mathrm{2h}}$ variance term that is modeled separately downstream rather than absorbed into the centered neighbor-overlap operator.
+
 ## Blind inputs
 
-- Observed candidate comoving abundance $\phi_{\mathrm{ob}}(\lambda_b, z)$ in $(h^{-1}\,\mathrm{Mpc})^{-3}$.
+- Observed candidate logarithmic comoving abundance $\phi_{\mathrm{ob}}(\ln\lambda_b, z) \equiv \mathrm{d}n_{\mathrm{ob}}/\mathrm{d}\ln\lambda_b$ in $(h^{-1}\,\mathrm{Mpc})^{-3}$.
 - Standalone `ColorStretchCoordinate` providing $\sigma_c(z)$.
 - Effective luminosity-normalized redMaPPer background $b_{\mathrm{eff}}(\chi^2) = b(m_{\mathrm{eff}}, \chi^2, z) / \phi_{\mathrm{RM}}(m_{\mathrm{eff}}, z)$.
-- Either blind `ExpPLClusteringParams` (`cosmology_free_exppl`) or a `CosmologyBundle` wrapping `CLensPy` (`cosmology_dependent`).
+- Either blind `ExpPLClusteringParams` (`cosmology_free_exppl`, with optional explicit `dchi_dz_hiMpc` to bypass the fixed flat $\Omega_{m,0} = 0.30$ geometric default) or a `CosmologyBundle` wrapping `CLensPy` (`cosmology_dependent`).
 
 ## API reference
 

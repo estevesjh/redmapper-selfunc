@@ -13,8 +13,11 @@ operator factorizing each neighboring cluster encounter into:
    first-principles Pass-2 companion self-deblending retention ``r_self``.
 
 Supports three finder resolution modes (``"percolation"``, ``"pass2"``, and
-``"none"``) and two encounter-clustering backends (``"cosmology_free_exppl"``
-with zero cosmological drift, and ``"cosmology_dependent"`` backed by CLensPy).
+``"none"``) and two encounter-clustering backends: ``"cosmology_free_exppl"``
+(which avoids ``P(k)``, ``S_8``, the halo mass function, and halo bias
+completely; omitting ``dchi_dz_hiMpc`` uses a fixed flat ``Omega_m0 = 0.30``
+geometric conversion, while passing ``dchi_dz_hiMpc`` explicitly removes even
+that geometric default) and ``"cosmology_dependent"`` backed by CLensPy.
 """
 
 from __future__ import annotations
@@ -56,9 +59,11 @@ class NeighborOverlapConfig:
             ``"pass2"`` (symmetric competing-template deblending over all neighbors
             ``lambda_b >= lambda_min_neighbor``), or ``"none"`` (isolated baseline).
         clustering_mode: Neighbor encounter clustering backend:
-            ``"cosmology_free_exppl"`` (empirical exponentially cut power law with
-            zero cosmological drift) or ``"cosmology_dependent"`` (CLensPy nonlinear
-            matter correlation and abundance-matched Tinker bias).
+            ``"cosmology_free_exppl"`` (empirical exponentially cut power law avoiding
+            ``P(k)``, ``S_8``, HMF, and halo bias; uses a fixed flat ``Omega_m0 = 0.30``
+            geometric ``d chi / dz`` conversion unless ``dchi_dz_hiMpc`` is supplied
+            explicitly) or ``"cosmology_dependent"`` (CLensPy nonlinear matter
+            correlation and abundance-matched Tinker bias).
         lambda_min_neighbor: Minimum candidate neighbor richness ``lambda_b`` included.
         r_excl_factor: Physical 3D halo-exclusion factor multiplying
             ``R_200m(lambda_h) + R_200m(lambda_b)`` in cosmology-dependent mode.
@@ -624,8 +629,12 @@ def compute_neighbor_overlap_loss_distribution(
             ``clustering_mode == "cosmology_free_exppl"``.
         cosmology_bundle: ``CosmologyBundle`` wrapping CLensPy (required when
             ``clustering_mode == "cosmology_dependent"``; ignored in
-            ``"cosmology_free_exppl"`` mode to guarantee zero cosmology drift).
+            ``"cosmology_free_exppl"`` mode so ``P(k)``, ``S_8``, HMF, and halo bias
+            never enter).
         dchi_dz_hiMpc: Optional comoving radial derivative ``d chi / dz`` in h^-1 Mpc.
+            In ``"cosmology_free_exppl"`` mode, omitting ``dchi_dz_hiMpc`` falls back
+            to a fixed flat ``Omega_m0 = 0.30`` geometric distance conversion; passing
+            ``dchi_dz_hiMpc`` explicitly removes even that geometric distance default.
         lambda_neighbor_edges: Optional strictly increasing neighbor richness bin edges.
 
     Returns:
