@@ -11,9 +11,8 @@ from numpy.typing import NDArray
 from scipy.interpolate import PchipInterpolator
 
 from redmapper_selfunc.cosmology.background import nfw_projected_f_and_g
-from redmapper_selfunc.selection.percolation import outer_percolation_window
 from redmapper_selfunc.survey.red_sequence import sigma_s_from_color_logits
-from redmapper_selfunc.utils.model_parameters import SelectionModelParams
+from redmapper_selfunc.utils.model_parameters import PercolationParams, SelectionModelParams
 from redmapper_selfunc.utils.timing import timed
 
 FloatArray = NDArray[np.float64]
@@ -218,6 +217,19 @@ def compute_blind_eta_R_spline(
         return np.clip(out, 0.02, eta_max)
 
     return eta_R_fn, tab
+
+
+def outer_percolation_window(
+    x_mid: FloatArray,
+    lam_ob_mean: float,
+    p_perc: float,
+    perc: PercolationParams,
+) -> FloatArray:
+    """Outer-only Gaussian percolation exclusion dip w_perc(x) (= 1 strictly for x <= 1)."""
+    xm = np.asarray(x_mid, dtype=np.float64)
+    amp = float(p_perc) * ((perc.w_perc_lambda_pivot / max(float(lam_ob_mean), 8.0)) ** perc.w_perc_power_index)
+    dip = np.clip(amp, 0.0, perc.w_perc_max) * np.exp(-0.5 * ((xm - perc.w_perc_x0) / perc.w_perc_sigma) ** 2)
+    return np.where(xm > 1.0, 1.0 - dip, 1.0)
 
 
 def compute_pmem_invariant_kernels(
