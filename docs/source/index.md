@@ -27,10 +27,12 @@ data/notation_dictionary
 
 cosmology/background
 survey/red_sequence
+survey/color_coordinate
 survey/aperture
 survey/footprint_mask
 selection/sightline_kernel
 selection/percolation
+selection/neighbor_overlap
 selection/richness_correlation
 kernels/aperture_window
 kernels/limber_projection
