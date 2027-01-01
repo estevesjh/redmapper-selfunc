@@ -158,6 +158,8 @@ class SatelliteProfileConfig(BaseModel):
     r_s_slope: float = Field(default=0.22, ge=-0.5, le=1.0)
     r_s_z_slope: float = Field(default=-0.50, ge=-2.5, le=2.5)
     r_trunc_over_rlam: float = Field(default=1.15, gt=0.1, le=5.0)
+    r_trunc_slope: float = Field(default=0.33, ge=-0.5, le=1.0)
+    r_trunc_z_slope: float = Field(default=-1.0, ge=-2.5, le=1.0)
     r_trunc_phys_hiMpc: float | None = Field(default=None, gt=0.0)
     einasto_alpha: float = Field(default=0.20, gt=0.02, le=1.5)
     lambda_pivot: float = Field(default=20.0, gt=0.0)
@@ -180,11 +182,21 @@ class SatelliteProfileConfig(BaseModel):
         val = self.r_s_20_phys_hiMpc * (lam_ratio**self.r_s_slope) * (z_ratio**self.r_s_z_slope)
         return float(np.clip(val, self.r_s_min_phys_hiMpc, self.r_s_max_phys_hiMpc))
 
-    def truncation_radius_phys_hiMpc(self, lambda_tr: float) -> float:
-        """Evaluate 3D physical satellite truncation radius ``r_trunc`` in h^-1 Mpc."""
+    def truncation_radius_phys_hiMpc(self, lambda_tr: float, z_eff: float | None = None) -> float:
+        """Evaluate 3D physical satellite truncation radius ``r_trunc(lambda_tr, z)`` in h^-1 Mpc.
+
+        Defaults to physical ``R_200m`` scaling ``(lambda_tr / lambda_pivot)^r_trunc_slope``
+        times ``((1 + z) / (1 + z_pivot))^r_trunc_z_slope`` anchored at
+        ``r_trunc_over_rlam * R_lambda(lambda_pivot)`` so fixed physical ``R_lambda``
+        naturally encloses a larger fraction of the halo at higher redshift.
+        """
         if self.r_trunc_phys_hiMpc is not None:
             return float(self.r_trunc_phys_hiMpc)
-        return float(self.r_trunc_over_rlam * _r_lambda_phys_hiMpc(lambda_tr))
+        r_piv = self.r_trunc_over_rlam * _r_lambda_phys_hiMpc(self.lambda_pivot)
+        lam_ratio = max(float(lambda_tr), 1.0) / self.lambda_pivot
+        z_val = self.z_pivot if z_eff is None else float(z_eff)
+        z_ratio = (1.0 + z_val) / (1.0 + self.z_pivot)
+        return float(r_piv * (lam_ratio**self.r_trunc_slope) * (z_ratio**self.r_trunc_z_slope))
 
     def bcg_weight(self, lambda_tr: float) -> float:
         """Return central BCG member weight fraction in ``[0, 0.5]``."""
@@ -662,7 +674,7 @@ def _eval_membership_given_sigma_nfw(
 
         max_mag = m_star - 2.5 * math.log10(lval_ref)
         m_lo = max(m_star - 3.5, 12.2)
-        m_hi = max_mag + 0.35
+        m_hi = max_mag + 0.25
         u01, w01 = _gl_01(cfg.n_mag_quad)
         m_nodes = m_lo + (m_hi - m_lo) * u01
         dm_w = (m_hi - m_lo) * w01
@@ -673,10 +685,13 @@ def _eval_membership_given_sigma_nfw(
         phi_m = redmapper_schechter_luminosity_filter(m_nodes, m_star, alpha_lum=alpha_l, lum_norm=lum_norm)
         m_err = np.full_like(m_nodes, 0.04, dtype=np.float64)
         theta_i = redmapper_luminosity_taper(m_nodes, m_err, max_mag, limmag)
+        # Normalize Schechter weights strictly over the bound-richness luminosity range m <= max_mag
+        # (L >= L_ref) so adding the soft faint buffer [max_mag, m_hi] never dilutes A_lambda.
         w_m = phi_m * dm_w
-        w_m_sum = float(np.sum(w_m))
-        if w_m_sum > 0.0:
-            w_m = w_m / w_m_sum
+        in_ref = m_nodes <= max_mag
+        w_ref_sum = float(np.sum(w_m[in_ref])) if np.any(in_ref) else float(np.sum(w_m))
+        if w_ref_sum > 0.0:
+            w_m = w_m / w_ref_sum
 
         def _avg_over_color_and_mag(chi2_mat: FloatArray) -> FloatArray:
             n_ds, n_c = chi2_mat.shape
@@ -691,11 +706,13 @@ def _eval_membership_given_sigma_nfw(
                     bkg.sigma_g_lookup(float(z_eff), chi2_mat.ravel(), m_rep),
                     dtype=np.float64,
                 ).reshape(chi2_mat.shape)
-                b_phys = np.where(np.isfinite(sig_g) & (sig_g >= 0.0), sig_g * inv_s_mpc2, np.inf)
+                # Empty bright-magnitude background cells in redMaPPer bkg.fit carry +inf/NaN
+                # sentinels meaning zero background density (b_phys = 0 => p_mem = 1, NOT 0!).
+                b_phys = np.where(np.isfinite(sig_g) & (sig_g >= 0.0), sig_g * inv_s_mpc2, 0.0)
                 u_cm = np.where(valid_c, rho_c * float(phi_m[im]), 0.0)
                 num = u_cm[:, :, None] * lam_u_rad[None, None, :]
                 denom = num + b_phys[:, :, None]
-                pm = np.where((num > 0.0) & np.isfinite(denom) & (denom > 0.0), num / denom, 0.0)
+                pm = np.where((num > 0.0) & (denom > 0.0), num / np.maximum(denom, 1e-30), 0.0)
                 out += float(w_m[im] * theta_i[im]) * np.einsum("c,dcr->dr", w_col, pm)
             return out
 
@@ -806,7 +823,7 @@ def evaluate_host_recovery_mean(
     # Build normalized radial satellite quadrature nodes in physical h^-1 Mpc.
     sat_cfg = cfg.satellite_profile
     r_s_sat = sat_cfg.scale_radius_phys_hiMpc(lambda_tr, z_eff)
-    r_trunc = sat_cfg.truncation_radius_phys_hiMpc(lambda_tr)
+    r_trunc = sat_cfg.truncation_radius_phys_hiMpc(lambda_tr, z_eff)
     f_bcg = sat_cfg.bcg_weight(lambda_tr)
 
     u_r, w_r01 = _gl_01(cfg.n_r_quad)
