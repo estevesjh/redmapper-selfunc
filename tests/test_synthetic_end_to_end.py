@@ -60,7 +60,7 @@ from redmapper_selfunc.selection.host_recovery import (
     RedFractionConfig,
     SatelliteProfileConfig,
     SkyMaskAttenuationConfig,
-    evaluate_host_richness_survival,
+    evaluate_host_richness_exceedance,
 )
 from redmapper_selfunc.selection.neighbor_overlap import (
     ExpPLClusteringParams,
@@ -292,7 +292,7 @@ def test_tier1_synthetic_end_to_end_cosmology_free_recovery_and_zero_drift(
     # ------------------------------------------------------------------
     # STEP 2: Cosmology-Free ExpPL Outer-Ring Transfer -> mu_2h
     # ------------------------------------------------------------------
-    los_cfg = LineOfSightWindowConfig.gaussian(sigma_pi_hiMpc=85.0)
+    los_cfg = LineOfSightWindowConfig.gaussian(sigma_pi_1w_hiMpc=60.0)
     exppl_true_cfg = ExpPLCorrelationConfig(
         amplitude=0.44,
         gamma=1.65,
@@ -410,13 +410,15 @@ def test_tier1_synthetic_end_to_end_cosmology_free_recovery_and_zero_drift(
     sd_cfg_true = CoxLevyLogNormalKernelConfig(
         f_1g=f_1g_true,
         group_kernel_type="tempered_gamma",
-        alpha_grp=1.0 - alpha_grp_true,
+        alpha_grp=alpha_grp_true,
         w_star_grp=w_star_grp_true,
         sigma_lss_sq=sigma_lss_sq_true,
         p_1g_grid=jump_dist.w_grid[1:].tolist(),
         p_1g_weights=jump_dist.p_1g_pmf[1:].tolist(),
     )
     sd_true = evaluate_sightline_distribution(mu_2h=mu_true_direct.mu_2h, config=sd_cfg_true, d_lambda=0.05)
+    assert np.all((sd_true.upper_tail >= 0.0) & (sd_true.upper_tail <= 1.0))
+    assert float(sd_true.exceedance_at(0.0)) == pytest.approx(1.0, abs=1e-6)
 
     def _make_hr_cfg(pzc: PhotoZColorStretchConfig) -> HostRecoveryConfig:
         return HostRecoveryConfig(
@@ -437,7 +439,7 @@ def test_tier1_synthetic_end_to_end_cosmology_free_recovery_and_zero_drift(
         z_bin_edges=z_edges,
         lambda_tr_grid=lam_tr_grid,
         z_grid=z_grid,
-        host_survival_fn=lambda d, ltr, z, c: evaluate_host_richness_survival(
+        host_exceedance_fn=lambda d, ltr, z, c: evaluate_host_richness_exceedance(
             d, ltr, z, c, hr_true_cfg, color_coord=color_coord, b_eff_fn=0.35
         ),
         sightline_dist_fn=sd_true,
@@ -467,19 +469,11 @@ def test_tier1_synthetic_end_to_end_cosmology_free_recovery_and_zero_drift(
 
     deconv_runs = []
     for _trial_cosmo in (c_lo, c_hi):
-        # Map recovered Step-1 parameters into CoxLevyLogNormalKernelConfig (with alpha_grp_eff = 1 - shape)
-        alpha_step1 = float(np.clip(step1_res.alpha_grp, 0.05, 3.0))
+        # Direct canonical Step-1 -> Step-2 handoff (zero manual alpha_grp remapping!)
+        sd_cfg_blind = step1_res.to_sightline_kernel_config()
         sd_blind = evaluate_sightline_distribution(
             mu_2h=step2_res.mu_2h,
-            config=CoxLevyLogNormalKernelConfig(
-                f_1g=step1_res.f_1g,
-                group_kernel_type="tempered_gamma",
-                alpha_grp=1.0 - alpha_step1,
-                w_star_grp=step1_res.w_star_grp,
-                sigma_lss_sq=step1_res.sigma_lss_sq,
-                p_1g_grid=jump_dist.w_grid[1:].tolist(),
-                p_1g_weights=jump_dist.p_1g_pmf[1:].tolist(),
-            ),
+            config=sd_cfg_blind,
             d_lambda=0.05,
         )
         hr_blind_cfg = _make_hr_cfg(pzc_fit)
@@ -488,7 +482,7 @@ def test_tier1_synthetic_end_to_end_cosmology_free_recovery_and_zero_drift(
             z_bin_edges=z_edges,
             lambda_tr_grid=lam_tr_grid,
             z_grid=z_grid,
-            host_survival_fn=lambda d, ltr, z, c: evaluate_host_richness_survival(
+            host_exceedance_fn=lambda d, ltr, z, c: evaluate_host_richness_exceedance(
                 d, ltr, z, c, hr_blind_cfg, color_coord=color_coord, b_eff_fn=0.35
             ),
             sightline_dist_fn=sd_blind,
@@ -537,7 +531,7 @@ def test_tier1_synthetic_end_to_end_cosmology_dependent_clenspy_hmf_hod() -> Non
     # STEP 2 (Cosmology-Dependent): Shared b_bar_lambda from xi_ll + xi_cl
     # ------------------------------------------------------------------
     b_lam_true = 1.68
-    los_cfg = LineOfSightWindowConfig.gaussian(sigma_pi_hiMpc=85.0)
+    los_cfg = LineOfSightWindowConfig.gaussian(sigma_pi_1w_hiMpc=60.0)
     corr_true_cfg = CosmologyDependentCorrelationConfig.from_astropy(
         cosmo_astropy,
         sigma_8=0.82,
@@ -590,7 +584,7 @@ def test_tier1_synthetic_end_to_end_cosmology_dependent_clenspy_hmf_hod() -> Non
 
     sd_ref = evaluate_sightline_distribution(
         mu_2h=4.5,
-        config=CoxLevyLogNormalKernelConfig(f_1g=0.72, alpha_grp=0.45, w_star_grp=3.6, sigma_lss_sq=0.10),
+        config=CoxLevyLogNormalKernelConfig(f_1g=0.72, alpha_grp=-0.45, w_star_grp=3.6, sigma_lss_sq=0.10),
         d_lambda=0.05,
     )
     color_coord = _build_known_color_coord()
@@ -607,7 +601,7 @@ def test_tier1_synthetic_end_to_end_cosmology_dependent_clenspy_hmf_hod() -> Non
         z_bin_edges=z_edges,
         lambda_tr_grid=lam_tr_grid,
         z_grid=z_grid,
-        host_survival_fn=lambda d, ltr, z, c: evaluate_host_richness_survival(
+        host_exceedance_fn=lambda d, ltr, z, c: evaluate_host_richness_exceedance(
             d, ltr, z, c, hr_cfg, color_coord=color_coord, b_eff_fn=0.35
         ),
         sightline_dist_fn=sd_ref,

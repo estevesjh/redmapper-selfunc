@@ -44,6 +44,8 @@ from redmapper_selfunc.kernels.correlation_models import (
     evaluate_xi_3d_hiMpc,
     evaluate_xi_cluster_lambda_2h,
     evaluate_xi_lambda_lambda_lss,
+    fit_exppl_from_xi_lambda_lambda,
+    fit_satellite_scale_radius_from_inner_xi_cl,
     predict_mean_sightline_richness,
 )
 from redmapper_selfunc.selection.fixed_threshold_selection import (
@@ -61,7 +63,7 @@ from redmapper_selfunc.selection.host_recovery import (
     RedFractionConfig,
     SatelliteProfileConfig,
     SkyMaskAttenuationConfig,
-    evaluate_host_richness_survival,
+    evaluate_host_richness_exceedance,
 )
 from redmapper_selfunc.selection.neighbor_overlap import (
     ExpPLClusteringParams,
@@ -539,7 +541,26 @@ def test_exact_zero_cosmology_drift_step2_exppl_and_twocomp(
     r_3d = np.array([0.8, 2.0, 5.0, 15.0], dtype=np.float64)
     r_perp = np.array([0.0, 1.2, 2.5, 5.0], dtype=np.float64)
     pi_sep = np.zeros_like(r_perp)
-    los = LineOfSightWindowConfig.gaussian(sigma_pi_hiMpc=85.0)
+    los = LineOfSightWindowConfig.gaussian(sigma_pi_1w_hiMpc=60.0)
+
+    # Also verify blind ExpPL & inner-core r_s fitters touch zero CLensPy / zero cosmology!
+    r_disj = np.array([2.2, 2.6, 3.2, 4.0], dtype=np.float64)
+    xi_ll_syn = np.array([0.42, 0.34, 0.25, 0.17], dtype=np.float64)
+    xi_ll_err = 0.05 * xi_ll_syn
+    fit_lo = fit_exppl_from_xi_lambda_lambda(r_disj, xi_ll_syn, xi_ll_err, R_ap_hiMpc=1.0, z_eff=0.42, los_window=los)
+    fit_hi = fit_exppl_from_xi_lambda_lambda(r_disj, xi_ll_syn, xi_ll_err, R_ap_hiMpc=1.0, z_eff=0.42, los_window=los)
+    assert fit_lo.amplitude == fit_hi.amplitude
+    assert fit_lo.gamma == fit_hi.gamma
+
+    r_core = np.array([0.12, 0.24, 0.42, 0.65, 0.90], dtype=np.float64)
+    xi_core = np.array([18.0, 10.5, 5.2, 2.3, 0.9], dtype=np.float64)
+    rs_lo = fit_satellite_scale_radius_from_inner_xi_cl(
+        r_core, xi_core, 0.08 * xi_core, R_lam_hiMpc=1.0, z_eff=0.42
+    )
+    rs_hi = fit_satellite_scale_radius_from_inner_xi_cl(
+        r_core, xi_core, 0.08 * xi_core, R_lam_hiMpc=1.0, z_eff=0.42
+    )
+    assert rs_lo == rs_hi
 
     configs: tuple[ExpPLCorrelationConfig | TwoCompEmpiricalCorrelationConfig, ...] = (
         ExpPLCorrelationConfig(amplitude=0.42, gamma=1.65, r_0_hiMpc=10.0, r_cut_hiMpc=60.0, los_window=los),
@@ -683,7 +704,7 @@ def test_exact_zero_cosmology_drift_step4_deconvolve_cosmology_free(
             gamma=1.65,
             r_0_hiMpc=10.0,
             r_cut_hiMpc=60.0,
-            los_window=LineOfSightWindowConfig.gaussian(sigma_pi_hiMpc=85.0),
+            los_window=LineOfSightWindowConfig.gaussian(sigma_pi_1w_hiMpc=60.0),
         )
         mu_res = predict_mean_sightline_richness(
             lambda_rnd=3.4,
@@ -695,12 +716,16 @@ def test_exact_zero_cosmology_drift_step4_deconvolve_cosmology_free(
             R_ring_hiMpc=(2.0, 3.0),
             cosmo_bundle=poison_bundle,
         )
-        # Step 1/2 Cox-Levy sightline distribution
+        # Step 1/2 Cox-Levy sightline distribution (canonical alpha_grp + w_max_grp)
         sd = evaluate_sightline_distribution(
             mu_2h=mu_res.mu_2h,
-            config=CoxLevyLogNormalKernelConfig(f_1g=0.72, alpha_grp=0.45, w_star_grp=3.8, sigma_lss_sq=0.10),
+            config=CoxLevyLogNormalKernelConfig(
+                f_1g=0.72, alpha_grp=-0.45, w_star_grp=3.8, sigma_lss_sq=0.10, w_max_grp=25.0
+            ),
             d_lambda=0.05,
         )
+        assert np.all((sd.upper_tail >= 0.0) & (sd.upper_tail <= 1.0))
+        assert float(sd.exceedance_at(0.0)) == pytest.approx(1.0, abs=1e-6)
         # Step 3 Analytic Delta s overlap (cosmology-free ExpPL)
         ov = compute_neighbor_overlap_loss_distribution(
             z=0.44,
@@ -728,8 +753,8 @@ def test_exact_zero_cosmology_drift_step4_deconvolve_cosmology_free(
             n_chi_quad=6,
         )
 
-        def _host_surv(def_g: np.ndarray, ltr: float, zv: float, lcut: float) -> np.ndarray:
-            return evaluate_host_richness_survival(
+        def _host_exc(def_g: np.ndarray, ltr: float, zv: float, lcut: float) -> np.ndarray:
+            return evaluate_host_richness_exceedance(
                 def_g, ltr, zv, lcut, hr_cfg, color_coord=color_coord, b_eff_fn=0.35
             )
 
@@ -738,7 +763,7 @@ def test_exact_zero_cosmology_drift_step4_deconvolve_cosmology_free(
             z_bin_edges=z_edges,
             lambda_tr_grid=lam_tr_grid,
             z_grid=z_grid,
-            host_survival_fn=_host_surv,
+            host_exceedance_fn=_host_exc,
             sightline_dist_fn=sd,
         )
         phi_true = evaluate_modified_schechter_abundance(
