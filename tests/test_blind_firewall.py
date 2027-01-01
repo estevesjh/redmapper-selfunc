@@ -29,6 +29,8 @@ from pydantic import TypeAdapter, ValidationError
 
 import redmapper_selfunc.cosmology.background as bg_mod
 import redmapper_selfunc.kernels.correlation_models as corr_mod
+import redmapper_selfunc.selection.fixed_threshold_selection as fts_mod
+import redmapper_selfunc.selection.host_recovery as hr_mod
 import redmapper_selfunc.selection.neighbor_overlap as ov_mod
 import redmapper_selfunc.selection.random_sky_calibration as rsc_mod
 import redmapper_selfunc.selection.single_galaxy_jump_kernel as sgj_mod
@@ -43,6 +45,23 @@ from redmapper_selfunc.kernels.correlation_models import (
     evaluate_xi_cluster_lambda_2h,
     evaluate_xi_lambda_lambda_lss,
     predict_mean_sightline_richness,
+)
+from redmapper_selfunc.selection.fixed_threshold_selection import (
+    ModifiedSchechterAbundanceConfig,
+    ObservedClusterCountsData,
+    PenalizedLogSplineAbundanceConfig,
+    compute_binned_selection_matrix,
+    deconvolve_true_richness_abundance,
+    evaluate_modified_schechter_abundance,
+    parse_abundance_config,
+)
+from redmapper_selfunc.selection.host_recovery import (
+    HostRecoveryConfig,
+    MiscenteringConfig,
+    RedFractionConfig,
+    SatelliteProfileConfig,
+    SkyMaskAttenuationConfig,
+    evaluate_host_richness_survival,
 )
 from redmapper_selfunc.selection.neighbor_overlap import (
     ExpPLClusteringParams,
@@ -63,6 +82,7 @@ from redmapper_selfunc.selection.sightline_distributions import (
     EmgOrExponentialKernelConfig,
     OffsetLogNormalKernelConfig,
     SightlineDistributionConfig,
+    evaluate_sightline_distribution,
     parse_sightline_distribution_config,
 )
 from redmapper_selfunc.selection.single_galaxy_jump_kernel import (
@@ -112,6 +132,8 @@ REQUIRED_NEW_BLIND_MODULES: tuple[str, ...] = (
     "selection/sightline_distributions.py",
     "survey/color_coordinate.py",
     "selection/neighbor_overlap.py",
+    "selection/host_recovery.py",
+    "selection/fixed_threshold_selection.py",
 )
 
 
@@ -262,6 +284,23 @@ def _blind_schema_factories() -> list[tuple[str, Any, dict[str, Any]]]:
         ("PhotoZColorStretchConfig", PhotoZColorStretchConfig, {}),
         ("NeighborOverlapConfig", NeighborOverlapConfig, {}),
         ("ExpPLClusteringParams", ExpPLClusteringParams, {}),
+        ("SatelliteProfileConfig", SatelliteProfileConfig, {}),
+        ("RedFractionConfig", RedFractionConfig, {}),
+        ("MiscenteringConfig", MiscenteringConfig, {}),
+        ("SkyMaskAttenuationConfig", SkyMaskAttenuationConfig, {}),
+        ("HostRecoveryConfig", HostRecoveryConfig, {}),
+        (
+            "ObservedClusterCountsData",
+            ObservedClusterCountsData,
+            {
+                "lambda_edges": np.array([20.0, 30.0, 45.0, 60.0], dtype=np.float64),
+                "z_bin_edges": np.array([0.20, 0.32], dtype=np.float64),
+                "counts_obs": np.array([[500.0], [200.0], [80.0]], dtype=np.float64),
+                "area_deg2": 5000.0,
+            },
+        ),
+        ("ModifiedSchechterAbundanceConfig", ModifiedSchechterAbundanceConfig, {}),
+        ("PenalizedLogSplineAbundanceConfig", PenalizedLogSplineAbundanceConfig, {}),
     ]
 
 
@@ -310,6 +349,26 @@ def test_sightline_union_parser_forbids_simulation_truth_keywords(
         adapter.validate_python(payload)
 
 
+@pytest.mark.parametrize(
+    "abundance_payload",
+    [
+        {"form": "modified_schechter"},
+        {"form": "penalized_log_spline"},
+    ],
+    ids=["modified_schechter", "penalized_log_spline"],
+)
+@pytest.mark.parametrize("truth_key", FORBIDDEN_TRUTH_KWARGS)
+def test_abundance_union_parser_forbids_simulation_truth_keywords(
+    abundance_payload: dict[str, Any],
+    truth_key: str,
+) -> None:
+    """Discriminated union ``TrueRichnessAbundanceConfig`` rejects simulation-truth keys."""
+    payload = dict(abundance_payload)
+    payload[truth_key] = 42.0
+    with pytest.raises(ValidationError):
+        parse_abundance_config(payload)
+
+
 # ---------------------------------------------------------------------------
 # 3. Exact 0.0000 Cosmology-Drift Test (Cosmology-Free Modes)
 # ---------------------------------------------------------------------------
@@ -341,6 +400,11 @@ def _block_all_cosmology_and_clenspy(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(corr_mod, "get_cosmology_bundle", _forbid)
     monkeypatch.setattr(corr_mod, "cosmology_bundle_from_astropy", _forbid)
     monkeypatch.setattr(sgj_mod, "get_cosmology_bundle", _forbid)
+    monkeypatch.setattr(hr_mod, "get_cosmology_bundle", _forbid)
+    monkeypatch.setattr(hr_mod, "cosmology_bundle_from_astropy", _forbid)
+    monkeypatch.setattr(hr_mod, "duffy08", _forbid)
+    monkeypatch.setattr(fts_mod, "cosmology_bundle_from_astropy", _forbid)
+    monkeypatch.setattr(fts_mod, "TinkerMassFunction", _forbid)
     monkeypatch.setattr(ov_mod, "TinkerMassFunction", _forbid)
     monkeypatch.setattr(ov_mod, "TwoHaloTerm", _forbid)
     monkeypatch.setattr(ov_mod, "duffy08", _forbid)
@@ -590,6 +654,133 @@ def test_exact_zero_cosmology_drift_step3_neighbor_overlap_exppl(
         assert np.array_equal(res_lo.mean_loss_1h, res_hi.mean_loss_1h)
         assert np.array_equal(res_lo.bcg_mask_completeness, res_hi.bcg_mask_completeness)
         assert np.array_equal(res_lo.r_self_pass2, res_hi.r_self_pass2)
+
+
+def test_exact_zero_cosmology_drift_step4_deconvolve_cosmology_free(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Step 4 cosmology-free deconvolution has bit-for-bit 0.0000 drift with CLensPy hard-blocked."""
+    _block_all_cosmology_and_clenspy(monkeypatch)
+    c_lo, c_hi = _trial_cosmologies_pm15pct_s8()
+    poison_lo: Any = _PoisonCosmologyBundle(c_lo)
+    poison_hi: Any = _PoisonCosmologyBundle(c_hi)
+
+    color_coord = _synthetic_color_coord()
+    pzc = PhotoZColorStretchConfig(mu_s=0.0, sigma_s_20=0.22, gamma_s=-0.35, nu_t=5.0, n_quad=7)
+    lam_edges = np.array([20.0, 26.0, 35.0, 48.0, 70.0, 120.0], dtype=np.float64)
+    z_edges = np.array([0.38, 0.50], dtype=np.float64)
+    lam_tr_grid = np.geomspace(8.0, 180.0, 36, dtype=np.float64)
+    z_grid = np.array([0.44], dtype=np.float64)
+
+    def _phi_obs(lam: np.ndarray) -> np.ndarray:
+        lam_a = np.asarray(lam, dtype=np.float64)
+        return 1.8e-4 * np.power(lam_a / 20.0, -1.85) * np.exp(-lam_a / 65.0)
+
+    def _run_step4_pipeline(poison_bundle: Any) -> tuple[Any, Any]:
+        # Step 2 cosmology-free ExpPL outer-ring transfer -> mu_2h
+        exppl_corr = ExpPLCorrelationConfig(
+            amplitude=0.42,
+            gamma=1.65,
+            r_0_hiMpc=10.0,
+            r_cut_hiMpc=60.0,
+            los_window=LineOfSightWindowConfig.gaussian(sigma_pi_hiMpc=85.0),
+        )
+        mu_res = predict_mean_sightline_richness(
+            lambda_rnd=3.4,
+            R_cut_hiMpc=0.90,
+            z_eff=0.44,
+            model_cfg=exppl_corr,
+            R_excl_hiMpc=1.1,
+            xi_ring_obs=0.45,
+            R_ring_hiMpc=(2.0, 3.0),
+            cosmo_bundle=poison_bundle,
+        )
+        # Step 1/2 Cox-Levy sightline distribution
+        sd = evaluate_sightline_distribution(
+            mu_2h=mu_res.mu_2h,
+            config=CoxLevyLogNormalKernelConfig(f_1g=0.72, alpha_grp=0.45, w_star_grp=3.8, sigma_lss_sq=0.10),
+            d_lambda=0.05,
+        )
+        # Step 3 Analytic Delta s overlap (cosmology-free ExpPL)
+        ov = compute_neighbor_overlap_loss_distribution(
+            z=0.44,
+            lambda_host_grid=np.array([12.0, 25.0, 55.0, 120.0], dtype=np.float64),
+            phi_obs_dndlnlam_dV=_phi_obs,
+            color_coord=color_coord,
+            config=NeighborOverlapConfig(
+                mode="percolation",
+                clustering_mode="cosmology_free_exppl",
+                n_fft=256,
+                n_rb_bins=6,
+                n_ds_bins=6,
+                n_color_quad_1d=6,
+            ),
+            cosmology_bundle=poison_bundle,
+        )
+        # Step 4 blind host recovery + binned selection + deconvolution
+        hr_cfg = HostRecoveryConfig(
+            miscentering=MiscenteringConfig(mode="external_gamma_prior", f_mis=0.20, tau_mis=0.18, n_mis_quad=5),
+            sky_mask=SkyMaskAttenuationConfig(enabled=False),
+            photoz_config=pzc,
+            overlap_result=ov,
+            n_r_quad=10,
+            n_phi_quad=6,
+            n_chi_quad=6,
+        )
+
+        def _host_surv(def_g: np.ndarray, ltr: float, zv: float, lcut: float) -> np.ndarray:
+            return evaluate_host_richness_survival(
+                def_g, ltr, zv, lcut, hr_cfg, color_coord=color_coord, b_eff_fn=0.35
+            )
+
+        sel = compute_binned_selection_matrix(
+            lambda_edges=lam_edges,
+            z_bin_edges=z_edges,
+            lambda_tr_grid=lam_tr_grid,
+            z_grid=z_grid,
+            host_survival_fn=_host_surv,
+            sightline_dist_fn=sd,
+        )
+        phi_true = evaluate_modified_schechter_abundance(
+            lam_tr_grid[:, None], z_grid[None, :], phi_star=85.0, lambda_star=38.0, gamma=1.40, beta=1.0
+        )
+        counts_obs = sel.predict_counts_from_phi_tr(phi_true, area_deg2=5000.0)
+        cdata = ObservedClusterCountsData(
+            lambda_edges=lam_edges,
+            z_bin_edges=z_edges,
+            counts_obs=counts_obs,
+            area_deg2=5000.0,
+        )
+        res_sch = deconvolve_true_richness_abundance(
+            cdata,
+            sel,
+            ModifiedSchechterAbundanceConfig(
+                phi_star_init=30.0, lambda_star_init=25.0, gamma_init=1.1, beta_init=1.0, fix_beta=True
+            ),
+            likelihood_mode="poisson",
+        )
+        res_spl = deconvolve_true_richness_abundance(
+            cdata,
+            sel,
+            PenalizedLogSplineAbundanceConfig(n_knots=6, spline_degree=3, alpha_reg=1.0),
+            likelihood_mode="poisson",
+        )
+        return res_sch, res_spl
+
+    sch_lo, spl_lo = _run_step4_pipeline(poison_lo)
+    sch_hi, spl_hi = _run_step4_pipeline(poison_hi)
+
+    assert sch_lo.converged and sch_hi.converged
+    assert np.array_equal(sch_lo.phi_tr_grid, sch_hi.phi_tr_grid)
+    assert np.array_equal(sch_lo.counts_model, sch_hi.counts_model)
+    assert np.array_equal(sch_lo.delta_lambda_2h_kj, sch_hi.delta_lambda_2h_kj)
+    assert np.array_equal(sch_lo.delta_N_2h_kj, sch_hi.delta_N_2h_kj)
+
+    assert spl_lo.converged and spl_hi.converged
+    assert np.array_equal(spl_lo.phi_tr_grid, spl_hi.phi_tr_grid)
+    assert np.array_equal(spl_lo.counts_model, spl_hi.counts_model)
+    assert np.array_equal(spl_lo.delta_lambda_2h_kj, spl_hi.delta_lambda_2h_kj)
+    assert np.array_equal(spl_lo.delta_N_2h_kj, spl_hi.delta_N_2h_kj)
 
 
 # ---------------------------------------------------------------------------
