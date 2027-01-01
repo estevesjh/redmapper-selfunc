@@ -36,6 +36,8 @@ selection/sightline_distributions
 selection/sightline_kernel
 selection/percolation
 selection/neighbor_overlap
+selection/host_recovery
+selection/fixed_threshold_selection
 selection/richness_correlation
 kernels/correlation_models
 kernels/aperture_window
