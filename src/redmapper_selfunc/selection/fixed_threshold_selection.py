@@ -58,7 +58,7 @@ _RESULT_CFG = ConfigDict(extra="forbid", arbitrary_types_allowed=True)
 _DEG2_TO_SR = (math.pi / 180.0) ** 2
 _SQRT2 = math.sqrt(2.0)
 
-HostSurvivalFn = Callable[[FloatArray, float, float, float], FloatArray]
+HostExceedanceFn = Callable[[FloatArray, float, float, float], FloatArray]
 SightlineDistProvider = (
     Callable[[float, float, float], SightlineDistributionResult] | SightlineDistributionResult
 )
@@ -163,30 +163,72 @@ def _resolve_sightline_dist(
     return sightline_dist_fn(lambda_tr, z_eff, lambda_cut)
 
 
-def _compute_cumulative_selection_with_moments(
+def _compute_cumulative_selection_at_threshold(
     lambda_cut: float,
     lambda_tr_grid: FloatArray,
     z_eff: float,
-    host_survival_fn: HostSurvivalFn,
+    host_exceedance_fn: HostExceedanceFn,
     sightline_dist_fn: SightlineDistProvider,
-) -> tuple[FloatArray, FloatArray, FloatArray, FloatArray]:
-    """Compute ``(S_lambda, delta_J, mu_2h, D_lambda)`` at a fixed threshold ``lambda_cut``.
-
-    Here ``delta_J = int d lambda_2h (lambda_2h - mu_2h) P(lambda_2h) P(lambda_1h >= lambda_cut - lambda_2h)``
-    is the unnormalized sightline richness excess integral above threshold ``lambda_cut``.
-    """
+) -> FloatArray:
+    """Compute exact fixed-threshold cumulative selection ``S_lambda(lambda_cut | lambda_tr, z)``."""
     lam_grid = np.asarray(lambda_tr_grid, dtype=np.float64)
     n_l = lam_grid.size
     if math.isinf(lambda_cut) and lambda_cut > 0.0:
-        zeros = np.zeros(n_l, dtype=np.float64)
-        ones = np.ones(n_l, dtype=np.float64)
-        return zeros, zeros.copy(), zeros.copy(), ones
+        return np.zeros(n_l, dtype=np.float64)
 
     s_cum = np.empty(n_l, dtype=np.float64)
-    delta_j = np.empty(n_l, dtype=np.float64)
-    mu_2h_arr = np.empty(n_l, dtype=np.float64)
-    d_lam_arr = np.empty(n_l, dtype=np.float64)
+    cached_static = isinstance(sightline_dist_fn, SightlineDistributionResult)
+    static_nodes: FloatArray | None = None
+    static_weights: FloatArray | None = None
+    if cached_static:
+        assert isinstance(sightline_dist_fn, SightlineDistributionResult)
+        static_nodes, static_weights = _sightline_quadrature_nodes_and_weights(sightline_dist_fn)
 
+    for idx, ltr in enumerate(lam_grid):
+        ltr_f = float(ltr)
+        if cached_static:
+            assert static_nodes is not None and static_weights is not None
+            x_nodes = static_nodes
+            w_nodes = static_weights
+        else:
+            sd = _resolve_sightline_dist(sightline_dist_fn, ltr_f, float(z_eff), float(lambda_cut))
+            x_nodes, w_nodes = _sightline_quadrature_nodes_and_weights(sd)
+
+        deficit = float(lambda_cut) - x_nodes
+        p_host = np.clip(
+            np.asarray(host_exceedance_fn(deficit, ltr_f, float(z_eff), float(lambda_cut)), dtype=np.float64),
+            0.0,
+            1.0,
+        )
+        s_cum[idx] = float(np.clip(np.dot(w_nodes, p_host), 0.0, 1.0))
+
+    return s_cum
+
+
+def _compute_single_aperture_bin_sightline_moments(
+    lambda_lo: float,
+    lambda_hi: float,
+    lambda_ref: float,
+    lambda_tr_grid: FloatArray,
+    z_eff: float,
+    host_exceedance_fn: HostExceedanceFn,
+    sightline_dist_fn: SightlineDistProvider,
+) -> tuple[FloatArray, FloatArray, FloatArray]:
+    """Compute ``(Delta lambda_2h, D_lambda, mu_2h)`` for bin ``[lambda_lo, lambda_hi)`` at one aperture ``R_ref``.
+
+    Evaluates both the sightline distribution ``P(lambda_2h | R_ref)`` and the
+    conditional bin probability
+    ``p_bin(x) = P(lambda_1h >= lambda_lo - x | R_ref) - P(lambda_1h >= lambda_hi - x | R_ref)``
+    at the exact same reference aperture ``R_ref = R_lambda(lambda_ref)`` so that
+    there is zero aperture-mismatch bias between lower and upper bin edges.
+    """
+    lam_grid = np.asarray(lambda_tr_grid, dtype=np.float64)
+    n_l = lam_grid.size
+    delta_lam_arr = np.zeros(n_l, dtype=np.float64)
+    d_lam_arr = np.ones(n_l, dtype=np.float64)
+    mu_2h_arr = np.zeros(n_l, dtype=np.float64)
+
+    open_top = math.isinf(lambda_hi) and lambda_hi > 0.0
     cached_static = isinstance(sightline_dist_fn, SightlineDistributionResult)
     static_nodes: FloatArray | None = None
     static_weights: FloatArray | None = None
@@ -207,26 +249,41 @@ def _compute_cumulative_selection_with_moments(
             mu_val = static_mu
             d_val = static_d
         else:
-            sd = _resolve_sightline_dist(sightline_dist_fn, ltr_f, float(z_eff), float(lambda_cut))
+            sd = _resolve_sightline_dist(sightline_dist_fn, ltr_f, float(z_eff), float(lambda_ref))
             x_nodes, w_nodes = _sightline_quadrature_nodes_and_weights(sd)
             mu_val = float(sd.mean)
             d_val = float(sd.dispersion_D_lambda)
 
-        deficit = float(lambda_cut) - x_nodes
-        p_host = np.clip(
-            np.asarray(host_survival_fn(deficit, ltr_f, float(z_eff), float(lambda_cut)), dtype=np.float64),
+        p_lo = np.clip(
+            np.asarray(
+                host_exceedance_fn(float(lambda_lo) - x_nodes, ltr_f, float(z_eff), float(lambda_ref)),
+                dtype=np.float64,
+            ),
             0.0,
             1.0,
         )
-        s_val = float(np.dot(w_nodes, p_host))
-        dj_val = float(np.dot(w_nodes * (x_nodes - mu_val), p_host))
+        if open_top:
+            p_bin = p_lo
+        else:
+            p_hi = np.clip(
+                np.asarray(
+                    host_exceedance_fn(float(lambda_hi) - x_nodes, ltr_f, float(z_eff), float(lambda_ref)),
+                    dtype=np.float64,
+                ),
+                0.0,
+                1.0,
+            )
+            p_bin = np.maximum(p_lo - p_hi, 0.0)
 
-        s_cum[idx] = float(np.clip(s_val, 0.0, 1.0))
-        delta_j[idx] = dj_val
-        mu_2h_arr[idx] = mu_val
+        s_ref = float(np.dot(w_nodes, p_bin))
+        if s_ref > 1e-12:
+            delta_lam_arr[idx] = float(np.dot(w_nodes * (x_nodes - mu_val), p_bin)) / s_ref
+        else:
+            delta_lam_arr[idx] = 0.0
         d_lam_arr[idx] = max(d_val, 1e-12)
+        mu_2h_arr[idx] = mu_val
 
-    return s_cum, delta_j, mu_2h_arr, d_lam_arr
+    return delta_lam_arr, d_lam_arr, mu_2h_arr
 
 
 # ---------------------------------------------------------------------------
@@ -239,7 +296,7 @@ def compute_cumulative_richness_selection(
     lambda_cut: float,
     lambda_tr_grid: FloatArray,
     z_eff: float,
-    host_survival_fn: HostSurvivalFn,
+    host_exceedance_fn: HostExceedanceFn,
     sightline_dist_fn: SightlineDistProvider,
 ) -> FloatArray:
     """Compute exact fixed-threshold cumulative richness selection ``S_lambda(lambda_cut | lambda_tr, z)``.
@@ -255,7 +312,7 @@ def compute_cumulative_richness_selection(
         lambda_cut: Fixed selection threshold richness ``lambda_cut > 0`` (or ``+inf``).
         lambda_tr_grid: 1D array of intrinsic host richnesses ``lambda_tr > 0``.
         z_eff: Effective cluster redshift.
-        host_survival_fn: Callable ``(deficit_grid, lambda_tr, z_eff, lambda_cut) -> FloatArray``
+        host_exceedance_fn: Callable ``(deficit_grid, lambda_tr, z_eff, lambda_cut) -> FloatArray``
             returning conditional host-member exceedance probability
             ``P(lambda_1h >= deficit | lambda_tr, z_eff; lambda_cut)``.
         sightline_dist_fn: Pre-evaluated ``SightlineDistributionResult`` or callable
@@ -274,14 +331,13 @@ def compute_cumulative_richness_selection(
     if lam_grid.ndim != 1 or lam_grid.size < 1 or np.any(lam_grid <= 0.0):
         raise ValueError("lambda_tr_grid must be a 1D array of positive values")
 
-    s_cum, _, _, _ = _compute_cumulative_selection_with_moments(
+    return _compute_cumulative_selection_at_threshold(
         lambda_cut,
         lam_grid,
         z_eff,
-        host_survival_fn,
+        host_exceedance_fn,
         sightline_dist_fn,
     )
-    return s_cum
 
 
 @dataclass(config=_RESULT_CFG)
@@ -301,12 +357,16 @@ class BinnedSelectionMatrix:
         S_j: Redshift-bin selection ``S_j(z | lambda_tr)``, shape ``(n_z_bins, n_lam_tr, n_z)``.
         S_kj: Combined bin selection ``S_kj(lambda_tr, z) = S_k(lambda_tr, z) * S_j(z | lambda_tr)``,
             shape ``(n_lam_bins, n_z_bins, n_lam_tr, n_z)``.
-        delta_lambda_2h_bin: Conditional sightline richness bias ``Delta lambda_2h(k | lambda_tr, z)``,
+        delta_lambda_2h_bin: Single-aperture conditional sightline richness bias
+            ``Delta lambda_2h(k | lambda_tr, z)`` evaluated at ``R_ref,k = R_lambda(lambda_ref,k)``,
             shape ``(n_lam_bins, n_lam_tr, n_z)``.
-        D_lambda_bin: Sightline dispersion ``D_lambda = Var(lambda_2h) / mu_2h`` at each bin's
-            lower threshold, shape ``(n_lam_bins, n_lam_tr, n_z)``.
-        mu_2h_bin: Baseline mean sightline richness ``mu_2h`` at each bin's lower threshold,
-            shape ``(n_lam_bins, n_lam_tr, n_z)``.
+        D_lambda_bin: Sightline dispersion ``D_lambda = Var(lambda_2h) / mu_2h`` evaluated at
+            each bin's single reference aperture ``R_ref,k``, shape ``(n_lam_bins, n_lam_tr, n_z)``.
+        mu_2h_bin: Baseline mean sightline richness ``mu_2h`` evaluated at each bin's single
+            reference aperture ``R_ref,k``, shape ``(n_lam_bins, n_lam_tr, n_z)``.
+        lambda_ref_bins: Single reference richness ``lambda_ref,k`` defining the reference
+            aperture ``R_ref,k`` for each bin (``sqrt(lambda_k * lambda_{k+1})`` for finite bins;
+            ``lambda_k`` for an open upper bin), shape ``(n_lam_bins,)``.
     """
 
     lambda_edges: FloatArray
@@ -322,6 +382,7 @@ class BinnedSelectionMatrix:
     delta_lambda_2h_bin: FloatArray
     D_lambda_bin: FloatArray
     mu_2h_bin: FloatArray
+    lambda_ref_bins: FloatArray
 
     @property
     def n_lam_bins(self) -> int:
@@ -366,7 +427,7 @@ def compute_binned_selection_matrix(
     z_bin_edges: FloatArray | list[float],
     lambda_tr_grid: FloatArray,
     z_grid: FloatArray,
-    host_survival_fn: HostSurvivalFn,
+    host_exceedance_fn: HostExceedanceFn,
     sightline_dist_fn: SightlineDistProvider,
     *,
     color_coord: ColorStretchCoordinate | None = None,
@@ -376,10 +437,18 @@ def compute_binned_selection_matrix(
 ) -> BinnedSelectionMatrix:
     """Precompute the exact fixed-threshold bin selection matrix ``S_kj(lambda_tr, z)``.
 
-    Combines fixed-threshold richness-bin selection
-    ``S_k(lambda_tr, z) = S_lambda(lambda_k) - S_lambda(lambda_{k+1})`` with the
-    analytic color-stretch Student-t redshift-bin selection ``S_j(z | lambda_tr)``
+    Combines exact fixed-threshold richness-bin selection
+    ``S_k(lambda_tr, z) = S_lambda(lambda_k) - S_lambda(lambda_{k+1})`` (each edge
+    evaluated at its own fixed threshold aperture ``R_k = R_lambda(lambda_k)``) with
+    the analytic color-stretch Student-t redshift-bin selection ``S_j(z | lambda_tr)``
     from ``survey/color_coordinate.py`` into ``S_kj = S_k * S_j``.
+
+    For each richness bin ``k = [lambda_k, lambda_{k+1})``, the conditional sightline
+    richness bias ``delta_lambda_2h_bin``, dispersion ``D_lambda_bin``, and baseline
+    mean ``mu_2h_bin`` are evaluated consistently at a single bin reference aperture
+    ``R_ref,k = R_lambda(lambda_ref,k)`` (with ``lambda_ref,k = sqrt(lambda_k * lambda_{k+1})``
+    for finite bins and ``lambda_ref,k = lambda_k`` for an open top bin), eliminating
+    mixed-aperture edge-difference artifacts when ``mu_2h(R)`` varies with aperture.
 
     Args:
         lambda_edges: Strictly increasing richness bin edges (length ``>= 2``; final
@@ -387,7 +456,7 @@ def compute_binned_selection_matrix(
         z_bin_edges: Strictly increasing photometric-redshift bin edges (length ``>= 2``).
         lambda_tr_grid: Strictly increasing intrinsic richness quadrature grid.
         z_grid: Strictly increasing true-redshift quadrature grid (length ``>= 1``).
-        host_survival_fn: Host-member exceedance callable
+        host_exceedance_fn: Host-member exceedance callable
             ``(deficit_grid, lambda_tr, z_eff, lambda_cut) -> FloatArray``.
         sightline_dist_fn: Pre-evaluated ``SightlineDistributionResult`` or callable
             ``(lambda_tr, z_eff, lambda_cut) -> SightlineDistributionResult``.
@@ -436,35 +505,50 @@ def compute_binned_selection_matrix(
         raise ValueError("Quadrature weights must match lambda_tr_grid and z_grid shapes")
 
     n_edges = l_edges.size
+    n_k = n_edges - 1
     n_j = z_edges.size - 1
     n_l = ltr_grid.size
     n_z = zg.size
 
     s_cum = np.zeros((n_edges, n_l, n_z), dtype=np.float64)
-    delta_j_edge = np.zeros((n_edges, n_l, n_z), dtype=np.float64)
-    mu_2h_edge = np.zeros((n_edges, n_l, n_z), dtype=np.float64)
-    d_lam_edge = np.ones((n_edges, n_l, n_z), dtype=np.float64)
-
     for ie, l_cut in enumerate(l_edges):
         for iz, z_val in enumerate(zg):
-            sc, dj, mu_v, d_v = _compute_cumulative_selection_with_moments(
+            s_cum[ie, :, iz] = _compute_cumulative_selection_at_threshold(
                 float(l_cut),
                 ltr_grid,
                 float(z_val),
-                host_survival_fn,
+                host_exceedance_fn,
                 sightline_dist_fn,
             )
-            s_cum[ie, :, iz] = sc
-            delta_j_edge[ie, :, iz] = dj
-            mu_2h_edge[ie, :, iz] = mu_v
-            d_lam_edge[ie, :, iz] = d_v
 
     s_k = np.maximum(s_cum[:-1] - s_cum[1:], 0.0)
-    # Conditional sightline richness bias in bin k = [lambda_k, lambda_{k+1}).
-    dj_bin = delta_j_edge[:-1] - delta_j_edge[1:]
-    delta_lam_2h_bin = np.where(s_k > 1e-12, dj_bin / np.maximum(s_k, 1e-12), 0.0)
-    d_lam_bin = d_lam_edge[:-1]
-    mu_2h_bin = mu_2h_edge[:-1]
+
+    # Single-aperture bin reference richness lambda_ref,k (geometric midpoint for finite bins,
+    # lower threshold for an open upper bin) so Delta lambda_2h, D_lambda, and mu_2h are
+    # evaluated consistently at one aperture R_ref,k with zero mixed-aperture edge-difference bias.
+    lambda_ref_bins = np.empty(n_k, dtype=np.float64)
+    delta_lam_2h_bin = np.zeros((n_k, n_l, n_z), dtype=np.float64)
+    d_lam_bin = np.ones((n_k, n_l, n_z), dtype=np.float64)
+    mu_2h_bin = np.zeros((n_k, n_l, n_z), dtype=np.float64)
+
+    for ik in range(n_k):
+        l_lo = float(l_edges[ik])
+        l_hi = float(l_edges[ik + 1])
+        l_ref = l_lo if (math.isinf(l_hi) and l_hi > 0.0) else math.sqrt(l_lo * l_hi)
+        lambda_ref_bins[ik] = l_ref
+        for iz, z_val in enumerate(zg):
+            dl_v, d_v, mu_v = _compute_single_aperture_bin_sightline_moments(
+                l_lo,
+                l_hi,
+                l_ref,
+                ltr_grid,
+                float(z_val),
+                host_exceedance_fn,
+                sightline_dist_fn,
+            )
+            delta_lam_2h_bin[ik, :, iz] = dl_v
+            d_lam_bin[ik, :, iz] = d_v
+            mu_2h_bin[ik, :, iz] = mu_v
 
     # Analytic color-stretch Student-t redshift-bin selection S_j(z | lambda_tr).
     s_j = np.zeros((n_j, n_l, n_z), dtype=np.float64)
@@ -505,6 +589,7 @@ def compute_binned_selection_matrix(
         delta_lambda_2h_bin=delta_lam_2h_bin,
         D_lambda_bin=d_lam_bin,
         mu_2h_bin=mu_2h_bin,
+        lambda_ref_bins=lambda_ref_bins,
     )
 
 

@@ -35,6 +35,9 @@ from scipy.optimize import brentq
 from scipy.special import beta as scipy_beta
 from scipy.special import erfcx, gammainc, log_ndtr, ndtr
 
+from redmapper_selfunc.selection.random_sky_calibration import (
+    discrete_tempered_group_jump_weights,
+)
 from redmapper_selfunc.utils.timing import timed
 
 FloatArray = NDArray[np.float64]
@@ -93,137 +96,6 @@ def _validate_p1g_pair(
     pos_mass = float(np.sum(p_arr[w_arr > 0.0]))
     if pos_mass <= 0.0:
         raise ValueError("p_1g_weights must place positive probability mass on w > 0")
-
-
-def discrete_tempered_group_jump_weights(
-    dx: float,
-    n_fft: int,
-    alpha_grp: float,
-    w_star_grp: float,
-    *,
-    w_min_grp: float | None = None,
-    w_max_grp: float | None = None,
-) -> FloatArray:
-    """Build cell-integrated discrete galaxy-group Levy weights normalized to unit richness.
-
-    Follows the canonical Step 1 Levy jump-measure convention
-    ``nu_grp(dw) ~ w^(alpha_grp - 1) exp(-w / w_star_grp) dw`` on
-    ``alpha_grp in (-0.75, 4.0]``:
-
-    - ``alpha_grp > 0``: tempered Gamma jump kernel integrated analytically with
-      ``scipy.special.gammainc`` across each cell (using the exact matching richness-mass
-      integral on any cell touching ``w = 0`` for smooth continuity across ``alpha_grp = 0``).
-    - ``-0.75 < alpha_grp <= 0``: tempered stable jump kernel (stability index
-      ``-alpha_grp``) integrated across each cell via 8-node Gauss-Legendre quadrature
-      (using the analytic power-law substitution on any cell touching ``w = 0``).
-
-    When untruncated, the continuous effective group weight satisfies
-    ``w_eff,grp = (alpha_grp + 1) * w_star_grp`` across both regimes. Optional lower
-    (``w_min_grp``) and upper (``w_max_grp``, e.g. ``w <= lambda_h`` under richest-first
-    percolation) cutoffs truncate the measure strictly to ``[w_min_grp, w_max_grp]``.
-
-    Args:
-        dx: Uniform FFT grid spacing ``Delta lambda > 0``.
-        n_fft: Full 1D FFT grid length (integer ``>= 4``).
-        alpha_grp: Canonical Levy power-law index in ``(-0.75, 4.0]``.
-        w_star_grp: Exponential tempering scale ``w_{*,grp} > 0``.
-        w_min_grp: Optional lower truncation weight ``>= 0``.
-        w_max_grp: Optional upper truncation weight ``> 0`` (must exceed ``w_min_grp``).
-
-    Returns:
-        Array ``nu_unit`` of shape ``(n_fft,)`` with ``nu_unit[0] == 0.0``,
-        ``nu_unit >= 0.0``, and ``sum_k (k * dx) * nu_unit[k] == 1.0``.
-
-    Raises:
-        ValueError: If arguments violate domain bounds or yield zero active mass.
-    """
-    if not (math.isfinite(dx) and dx > 0.0):
-        raise ValueError(f"dx must be finite and positive, got {dx}")
-    if n_fft < 4:
-        raise ValueError(f"n_fft must be >= 4, got {n_fft}")
-    if not (math.isfinite(alpha_grp) and -0.75 < alpha_grp <= 4.0):
-        raise ValueError(f"alpha_grp must lie in (-0.75, 4.0], got {alpha_grp}")
-    if not (math.isfinite(w_star_grp) and w_star_grp > 0.0):
-        raise ValueError(f"w_star_grp must be finite and positive, got {w_star_grp}")
-
-    lo_bound = 0.0 if w_min_grp is None else float(w_min_grp)
-    if not (math.isfinite(lo_bound) and lo_bound >= 0.0):
-        raise ValueError(f"w_min_grp must be finite and non-negative, got {w_min_grp}")
-
-    grid_hi = (float(n_fft) - 0.5) * dx
-    if w_max_grp is not None:
-        if not (math.isfinite(w_max_grp) and w_max_grp > 0.0):
-            raise ValueError(f"w_max_grp must be finite and positive, got {w_max_grp}")
-        if w_max_grp <= lo_bound:
-            raise ValueError(f"w_max_grp ({w_max_grp}) must exceed w_min_grp ({lo_bound})")
-        hi_bound = min(float(w_max_grp), grid_hi)
-    else:
-        hi_bound = grid_hi
-
-    if hi_bound <= lo_bound:
-        raise ValueError(f"Empty truncation interval [{lo_bound}, {hi_bound}] on FFT grid")
-
-    xk = np.arange(1, n_fft, dtype=np.float64) * dx
-    edges_hi = (np.arange(1, n_fft, dtype=np.float64) + 0.5) * dx
-    edges_lo = np.empty_like(edges_hi)
-    edges_lo[0] = 0.0
-    edges_lo[1:] = edges_hi[:-1]
-
-    cell_lo = np.maximum(edges_lo, lo_bound)
-    cell_hi = np.minimum(edges_hi, hi_bound)
-    active = cell_hi > cell_lo
-    if not np.any(active):
-        raise ValueError(
-            f"No active FFT cells inside [{lo_bound}, {hi_bound}] with dx={dx}, n_fft={n_fft}"
-        )
-
-    nu_raw = np.zeros(n_fft - 1, dtype=np.float64)
-    pos = active & (cell_lo > 0.0)
-    zero = active & (cell_lo <= 0.0)
-
-    if alpha_grp > 0.0:
-        if np.any(pos):
-            nu_raw[pos] = np.maximum(
-                gammainc(alpha_grp, cell_hi[pos] / w_star_grp)
-                - gammainc(alpha_grp, cell_lo[pos] / w_star_grp),
-                0.0,
-            )
-        if np.any(zero):
-            # Exact matching scale with gammainc(alpha_grp):
-            # int_0^hi w^alpha exp(-w/w*) dw / (Gamma(alpha) w*^alpha) = alpha * w* * gammainc(alpha+1, hi/w*)
-            nu_raw[zero] = (
-                alpha_grp * w_star_grp * gammainc(alpha_grp + 1.0, cell_hi[zero] / w_star_grp)
-            ) / xk[zero]
-    else:
-        u_01, w_01 = _gauss_legendre_01(8)
-        if np.any(pos):
-            lo_p = cell_lo[pos, None]
-            hi_p = cell_hi[pos, None]
-            w_q = lo_p + (hi_p - lo_p) * u_01[None, :]
-            nu_raw[pos] = (hi_p[:, 0] - lo_p[:, 0]) * np.sum(
-                w_01[None, :] * np.power(w_q, alpha_grp - 1.0) * np.exp(-w_q / w_star_grp),
-                axis=1,
-            )
-        if np.any(zero):
-            ap1 = alpha_grp + 1.0
-            hi_z = cell_hi[zero, None]
-            w_z = hi_z * np.power(u_01[None, :], 1.0 / ap1)
-            m_z = (np.power(hi_z[:, 0], ap1) / ap1) * np.sum(
-                w_01[None, :] * np.exp(-w_z / w_star_grp),
-                axis=1,
-            )
-            nu_raw[zero] = m_z / xk[zero]
-
-    richness_norm = float(np.sum(xk * nu_raw))
-    if not (math.isfinite(richness_norm) and richness_norm > 0.0):
-        raise ValueError(
-            f"Galaxy-group jump measure normalization collapsed (alpha_grp={alpha_grp}, "
-            f"w_star_grp={w_star_grp}, w_min_grp={w_min_grp}, w_max_grp={w_max_grp})"
-        )
-
-    nu_unit = np.zeros(n_fft, dtype=np.float64)
-    nu_unit[1:] = nu_raw / richness_norm
-    return nu_unit
 
 
 @dataclass(config=_CONFIG_STRICT)

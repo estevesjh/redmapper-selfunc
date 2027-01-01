@@ -22,8 +22,8 @@ Computes the blind 3D host-member richness recovery $A_\lambda \equiv \lambda_{\
 | `HostRecoveryConfig` | Pydantic `BaseModel` | Master host-recovery schema combining profiles, photo-$z$, $\sigma_{\mathrm{coh}}$, and optional `NeighborOverlapResult` |
 | `projected_satellite_profile` | Function | Line-of-sight projection of 3D-truncated NFW or Einasto satellite density |
 | `satellite_scale_radius_from_halo_mass` | Function (`@timed`) | Optional fiducial-cosmology `CLensPy` helper mapping $M_{200\mathrm{m}}$ to $r_{s,\mathrm{sat}}$ |
-| `evaluate_host_recovery_mean` | Function (`@timed`) | Blind 3D host recovery $A_\lambda^{\mathrm{3D}}(R_{\mathrm{off}}, \Delta z \mid \lambda_{\mathrm{tr}}, z; \lambda_{\mathrm{cut}})$ |
-| `evaluate_host_richness_survival` | Function (`@timed`) | Marginalized conditional exceedance probability $P(\lambda_{\mathrm{1h}} \ge \Delta \mid \lambda_{\mathrm{tr}}, z; \lambda_{\mathrm{cut}})$ |
+| `evaluate_host_recovery_mean` | Function (`@timed`) | Blind 3D host recovery $A_\lambda^{\mathrm{3D}}(R_{\mathrm{off}}, \Delta z \mid \lambda_{\mathrm{tr}}, z; \lambda_{\mathrm{cut}}) \in [0, 1.03]$ |
+| `evaluate_host_richness_exceedance` | Function (`@timed`) | Marginalized conditional exceedance probability $P(\lambda_{\mathrm{1h}} \ge \Delta \mid \lambda_{\mathrm{tr}}, z; \lambda_{\mathrm{cut}})$ |
 
 ## Mathematical formulation
 
@@ -59,20 +59,26 @@ $$
 \epsilon_\perp^2 \sim \chi^2_{N_{\mathrm{col}} - 1}.
 $$
 
-Blue-cloud cluster galaxies (fraction $1 - f_{\mathrm{red}}(r, z)$) receive an additional color distance offset $\Delta\chi_{\mathrm{blue}}^2$, reducing their acceptance inside $\chi^2 \le \chi_{\max}^2$.
+Blue-cloud cluster galaxies (fraction $1 - f_{\mathrm{red}}(r, z)$) receive an additional color distance offset $\Delta\chi_{\mathrm{blue}}^2$, reducing their acceptance inside $\chi^2 \le \chi_{\max}^2$. In the live redMaPPer `parfile` + `bkgfile` path, bright-magnitude sentinel cells carrying `+\infty` or `NaN` in `sigma_g_lookup` indicate zero background density ($b_{\mathrm{phys}} = 0 \Rightarrow p_{\mathrm{mem}} = 1$). Because soft faint-end luminosity acceptance above $m_{\max}(z)$ and outer-shell scatter can elevate recovered host richness slightly above unity, $A_\lambda^{\mathrm{3D}}$ is bounded by $[0, 1.03]$, matching Paper I's $A_{\max} = 1.03$ ceiling.
 
 ### 2. Blind satellite profile and optional `CLensPy` mapping
 
-The satellite scale radius $r_{s,\mathrm{sat}}(\lambda_{\mathrm{tr}}, z)$ is calibrated blindly from the inner 1-halo core of $\xi_{c\lambda}(R)$:
+The physical satellite scale radius $r_{s,\mathrm{sat}}(\lambda_{\mathrm{tr}}, z)$ and 3D truncation radius $r_{\mathrm{trunc}}(\lambda_{\mathrm{tr}}, z)$ are calibrated blindly from the inner 1-halo core of $\xi_{c\lambda}(R)$:
 
 $$
+\begin{aligned}
 r_{s,\mathrm{sat}}(\lambda_{\mathrm{tr}}, z)
-= r_{s,20}
-  \left(\frac{\lambda_{\mathrm{tr}}}{\lambda_{\mathrm{piv}}}\right)^{\alpha_r}
-  \left(\frac{1 + z}{1 + z_{\mathrm{piv}}}\right)^{\gamma_r},
+&= r_{s,20}
+   \left(\frac{\lambda_{\mathrm{tr}}}{\lambda_{\mathrm{piv}}}\right)^{\alpha_r}
+   \left(\frac{1 + z}{1 + z_{\mathrm{piv}}}\right)^{\gamma_r}, \\
+r_{\mathrm{trunc}}(\lambda_{\mathrm{tr}}, z)
+&= r_{\mathrm{trunc,piv}}
+   \left(\frac{\lambda_{\mathrm{tr}}}{\lambda_{\mathrm{piv}}}\right)^{\alpha_t}
+   \left(\frac{1 + z}{1 + z_{\mathrm{piv}}}\right)^{\gamma_t},
+\end{aligned}
 $$
 
-supporting either a 3D-truncated NFW density $[x(1+x)^2]^{-1}$ or a 3D-truncated Einasto profile $\exp[-(2/\alpha_E)(x^{\alpha_E} - 1)]$ inside $r_{\mathrm{trunc}}$. When comparing against halo-model expectations in a fiducial or trial flat $\Lambda\mathrm{CDM}$ cosmology, `satellite_scale_radius_from_halo_mass` evaluates $r_{s,\mathrm{sat}} = R_{200\mathrm{m,phys}}(M_{200\mathrm{m}}, z) / c_{\mathrm{sat}}$ via `CLensPy` (`CosmologyBundle` or `astropy.cosmology.FlatLambdaCDM`).
+with default $\gamma_t = -1$ reflecting physical $R_{200\mathrm{m}}(M, z) \propto (1 + z)^{-1}$ scaling so a fixed physical $R_{\mathrm{cut}}$ encloses a larger fraction of the host halo at higher redshift. Both a 3D-truncated NFW density $[x(1+x)^2]^{-1}$ and a 3D-truncated Einasto profile $\exp[-(2/\alpha_E)(x^{\alpha_E} - 1)]$ inside $r_{\mathrm{trunc}}$ are supported. When comparing against halo-model expectations in a fiducial or trial flat $\Lambda\mathrm{CDM}$ cosmology, `satellite_scale_radius_from_halo_mass` evaluates $r_{s,\mathrm{sat}} = R_{200\mathrm{m,phys}}(M_{200\mathrm{m}}, z) / c_{\mathrm{sat}}$ via `CLensPy` (`CosmologyBundle` or `astropy.cosmology.FlatLambdaCDM`).
 
 ### 3. Conditional host-member exceedance probability
 

@@ -30,7 +30,7 @@ from redmapper_selfunc.selection.host_recovery import (
     SatelliteProfileConfig,
     SkyMaskAttenuationConfig,
     evaluate_host_recovery_mean,
-    evaluate_host_richness_survival,
+    evaluate_host_richness_exceedance,
     projected_satellite_profile,
     satellite_scale_radius_from_halo_mass,
 )
@@ -171,7 +171,7 @@ __all__ = [
     "eval_uncorrelated_kernel_params",
     "evaluate_cox_levy_lognormal_pdf",
     "evaluate_host_recovery_mean",
-    "evaluate_host_richness_survival",
+    "evaluate_host_richness_exceedance",
     "evaluate_intrinsic_hod_weights",
     "evaluate_modified_schechter_abundance",
     "evaluate_sightline_distribution",

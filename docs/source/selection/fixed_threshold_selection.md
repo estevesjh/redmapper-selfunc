@@ -15,7 +15,7 @@ Combines blind random-sky sightline distributions $P(\lambda_{\mathrm{2h}})$, 3D
 
 | Symbol | Kind | Role |
 | :--- | :--- | :--- |
-| `BinnedSelectionMatrix` | Pydantic dataclass | Precomputed $S_\lambda$, $S_k$, $S_j$, $S_{kj}$, $\Delta\lambda_{\mathrm{2h}}$, $D_\lambda$, and fast forward predictor |
+| `BinnedSelectionMatrix` | Pydantic dataclass | Precomputed $S_\lambda$, $S_k$, $S_j$, $S_{kj}$, single-aperture $\Delta\lambda_{\mathrm{2h}}$, $D_\lambda$, $\lambda_{\mathrm{ref},k}$, and fast forward predictor |
 | `compute_cumulative_richness_selection` | Function (`@timed`) | Exact fixed-threshold cumulative selection $S_\lambda(\lambda_{\mathrm{cut}} \mid \lambda_{\mathrm{tr}}, z)$ |
 | `compute_binned_selection_matrix` | Function (`@timed`) | Precomputes $S_{kj}(\lambda_{\mathrm{tr}}, z) = S_k(\lambda_{\mathrm{tr}}, z)\,S_j(z \mid \lambda_{\mathrm{tr}})$ |
 | `ModifiedSchechterAbundanceConfig` | Pydantic `BaseModel` | 3- or 4-parameter Modified Schechter intrinsic richness abundance $\phi_{\mathrm{tr}}$ |
@@ -71,7 +71,28 @@ S_{kj}(\lambda_{\mathrm{tr}}, z)
 \equiv S_k(\lambda_{\mathrm{tr}}, z)\,S_j(z \mid \lambda_{\mathrm{tr}}).
 $$
 
-### 2. Cosmology-free mode: direct forward deconvolution of $\phi_{\mathrm{tr}}$
+### 2. Single-aperture convention for bin sightline bias $\Delta\lambda_{\mathrm{2h},k}$
+
+While $S_k = S_\lambda(\lambda_k) - S_\lambda(\lambda_{k+1})$ is exact across distinct threshold apertures $R_k \ne R_{k+1}$, subtracting centered sightline expectations evaluated at two different apertures drops the aperture-growth term $[\mu_{\mathrm{2h}}(R_{k+1}) - \mu_{\mathrm{2h}}(R_k)]\,S_\lambda(\lambda_{k+1})$. To eliminate mixed-aperture edge artifacts, `compute_binned_selection_matrix` evaluates each richness bin's conditional sightline richness bias $\Delta\lambda_{\mathrm{2h},k}$, dispersion $D_{\lambda,k}$, and baseline mean $\mu_{\mathrm{2h},k}$ consistently at a single bin reference aperture $R_{\mathrm{ref},k} = R_\lambda(\lambda_{\mathrm{ref},k})$ (with $\lambda_{\mathrm{ref},k} = \sqrt{\lambda_k \lambda_{k+1}}$ for finite bins and $\lambda_{\mathrm{ref},k} = \lambda_k$ for an open upper bin):
+
+$$
+\begin{aligned}
+p_{\mathrm{bin},k}(x)
+&= P\bigl(\lambda_{\mathrm{1h}} \ge \lambda_k - x
+     \mid \lambda_{\mathrm{tr}}, z; \lambda_{\mathrm{ref},k}\bigr) \\
+&\quad - P\bigl(\lambda_{\mathrm{1h}} \ge \lambda_{k+1} - x
+     \mid \lambda_{\mathrm{tr}}, z; \lambda_{\mathrm{ref},k}\bigr), \\
+\Delta\lambda_{\mathrm{2h},k}(\lambda_{\mathrm{tr}}, z)
+&= \frac{\int_0^\infty \mathrm{d}x\;(x - \mu_{\mathrm{2h},k})\,
+         P(x \mid R_{\mathrm{ref},k})\,p_{\mathrm{bin},k}(x)}
+        {\int_0^\infty \mathrm{d}x\;
+         P(x \mid R_{\mathrm{ref},k})\,p_{\mathrm{bin},k}(x)}.
+\end{aligned}
+$$
+
+Both the numerator and denominator share the exact same sightline distribution $P(\lambda_{\mathrm{2h}} \mid R_{\mathrm{ref},k})$ and dispersion $D_{\lambda,k} = \mathrm{Var}(\lambda_{\mathrm{2h}} \mid R_{\mathrm{ref},k}) / \mu_{\mathrm{2h},k}$.
+
+### 3. Cosmology-free mode: direct forward deconvolution of $\phi_{\mathrm{tr}}$
 
 Holding $S_{kj}(\lambda_{\mathrm{tr}}, z)$ fixed from blind Steps 1–3 (with zero feedback loop into $\nu_{\mathrm{grp}}$), every forward count evaluation is a single matrix–vector product:
 
@@ -118,7 +139,7 @@ P(\lambda_{\mathrm{tr}}, z \mid k, j)
 \end{aligned}
 $$
 
-### 3. Cosmology-dependent mode: `CLensPy` HMF $\otimes$ swappable intrinsic HOD
+### 4. Cosmology-dependent mode: `CLensPy` HMF $\otimes$ swappable intrinsic HOD
 
 Given a `CosmologyBundle` or `astropy.cosmology.FlatLambdaCDM` instance (explicitly recorded as a fiducial or trial cosmology in `cosmology_note`), `predict_cluster_counts_hmf_hod` evaluates `CLensPy`'s `TinkerMassFunction`, marginalizes over the chosen intrinsic HOD $P_{\mathrm{HOD}}(\lambda_{\mathrm{tr}} \mid M, z)$, and integrates counts via vectorized `np.einsum`:
 

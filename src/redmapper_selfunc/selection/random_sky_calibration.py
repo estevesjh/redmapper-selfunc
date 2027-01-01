@@ -20,7 +20,7 @@ Implements the strictly blind random-sky calibration stage of ``redmapper-selfun
 from __future__ import annotations
 
 import math
-from typing import Annotated, Any, Literal
+from typing import TYPE_CHECKING, Annotated, Any, Literal
 
 import numpy as np
 from astropy.cosmology import FlatLambdaCDM
@@ -43,6 +43,9 @@ from redmapper_selfunc.selection.single_galaxy_jump_kernel import (
 from redmapper_selfunc.survey.aperture import R_lambda_hiMpc
 from redmapper_selfunc.utils.run_config import CosmologyConfig
 from redmapper_selfunc.utils.timing import timed
+
+if TYPE_CHECKING:
+    from redmapper_selfunc.selection.sightline_distributions import CoxLevyLogNormalKernelConfig
 
 FloatArray = NDArray[np.float64]
 ComplexArray = NDArray[np.complex128]
@@ -644,20 +647,23 @@ def discrete_tempered_group_jump_weights(
         ValueError: If grid, index, tempering scale, or truncation bounds are invalid or
             yield zero integrated mass.
     """
-    if dx <= 0.0:
-        raise ValueError(f"dx must be positive, got {dx}")
+    if not (math.isfinite(dx) and dx > 0.0):
+        raise ValueError(f"dx must be finite and positive, got {dx}")
     if n_fft < 4:
         raise ValueError(f"n_fft must be >= 4, got {n_fft}")
-    if not (-0.75 < alpha_grp <= 4.0):
+    if not (math.isfinite(alpha_grp) and -0.75 < alpha_grp <= 4.0):
         raise ValueError(f"alpha_grp must lie in (-0.75, 4.0], got {alpha_grp}")
-    if w_star_grp <= 0.0:
-        raise ValueError(f"w_star_grp must be positive, got {w_star_grp}")
+    if not (math.isfinite(w_star_grp) and w_star_grp > 0.0):
+        raise ValueError(f"w_star_grp must be finite and positive, got {w_star_grp}")
 
     lo_cut = 0.0 if w_min_grp is None else float(w_min_grp)
-    if lo_cut < 0.0:
-        raise ValueError(f"w_min_grp must be non-negative, got {w_min_grp}")
-    if w_max_grp is not None and float(w_max_grp) <= lo_cut:
-        raise ValueError(f"w_max_grp ({w_max_grp}) must exceed w_min_grp ({lo_cut})")
+    if not (math.isfinite(lo_cut) and lo_cut >= 0.0):
+        raise ValueError(f"w_min_grp must be finite and non-negative, got {w_min_grp}")
+    if w_max_grp is not None:
+        if not (math.isfinite(w_max_grp) and float(w_max_grp) > 0.0):
+            raise ValueError(f"w_max_grp must be finite and positive, got {w_max_grp}")
+        if float(w_max_grp) <= lo_cut:
+            raise ValueError(f"w_max_grp ({w_max_grp}) must exceed w_min_grp ({lo_cut})")
 
     dx_f = float(dx)
     ws_f = float(w_star_grp)
@@ -1017,6 +1023,38 @@ class RandomSkyCalibrationResult:
             "w_min_grp": float(self.w_min_grp),
             "w_max_grp": self.w_max_grp if w_max_grp is None else float(w_max_grp),
         }
+
+    def to_sightline_kernel_config(
+        self,
+        *,
+        w_max_grp: float | None = None,
+    ) -> CoxLevyLogNormalKernelConfig:
+        """Build a validated Step-2 ``CoxLevyLogNormalKernelConfig`` directly from Step-1 calibration.
+
+        Requires zero manual parameter remapping and enforces strict Pydantic
+        validation via ``CoxLevyLogNormalKernelConfig``.
+
+        Args:
+            w_max_grp: Optional upper rank-truncation richness override (e.g., host
+                richness ``lambda_h`` under richest-first percolation).
+
+        Returns:
+            Validated ``CoxLevyLogNormalKernelConfig`` ready for
+            ``evaluate_sightline_distribution``.
+        """
+        from redmapper_selfunc.selection.sightline_distributions import CoxLevyLogNormalKernelConfig
+
+        cfg_dict = self.to_sightline_kernel_config_dict(w_max_grp=w_max_grp)
+        return CoxLevyLogNormalKernelConfig(
+            f_1g=cfg_dict["f_1g"],
+            alpha_grp=cfg_dict["alpha_grp"],
+            w_star_grp=cfg_dict["w_star_grp"],
+            sigma_lss_sq=cfg_dict["sigma_lss_sq"],
+            p_1g_grid=cfg_dict["p_1g_grid"],
+            p_1g_weights=cfg_dict["p_1g_weights"],
+            w_min_grp=cfg_dict["w_min_grp"],
+            w_max_grp=cfg_dict["w_max_grp"],
+        )
 
 
 def _bin_pmf_to_hist(x_grid: FloatArray, pmf: FloatArray, edges: FloatArray) -> FloatArray:

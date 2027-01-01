@@ -186,7 +186,7 @@ class SatelliteProfileConfig(BaseModel):
         """Evaluate 3D physical satellite truncation radius ``r_trunc(lambda_tr, z)`` in h^-1 Mpc.
 
         Defaults to physical ``R_200m`` scaling ``(lambda_tr / lambda_pivot)^r_trunc_slope``
-        times ``((1 + z) / (1 + z_pivot))^r_trunc_z_slope`` anchored at
+        times ``((1 + z) / (1 + z_pivot))^r_trunc_z_slope`` normalized at
         ``r_trunc_over_rlam * R_lambda(lambda_pivot)`` so fixed physical ``R_lambda``
         naturally encloses a larger fraction of the halo at higher redshift.
         """
@@ -799,8 +799,10 @@ def evaluate_host_recovery_mean(
             ``bkgfile`` is used without ``da_hiMpc``.
 
     Returns:
-        Mean 3D host recovery ``A_lambda^3D`` in ``[0, 1]`` matching the
-        broadcast shape of ``(R_off_phys_hiMpc, delta_z)``.
+        Mean 3D host recovery ``A_lambda^3D`` in ``[0, 1.03]`` (matching Paper I's
+        ``A_max = 1.03`` cap when soft faint-end luminosity or outer-shell scatter
+        elevates recovered richness slightly above unity), matching the broadcast
+        shape of ``(R_off_phys_hiMpc, delta_z)``.
 
     Raises:
         ValueError: If ``lambda_tr <= 0``, ``lambda_cut <= 0``, or ``R_off < 0``.
@@ -915,7 +917,7 @@ def evaluate_host_recovery_mean(
         a_table[ir] = np.clip(
             np.einsum("dr,r->d", p_red, w_red) + np.einsum("dr,r->d", p_blue, w_blue),
             0.0,
-            1.0,
+            1.03,
         )
 
     out = a_table[roff_inv, dz_inv].reshape(r_off_b.shape)
@@ -923,7 +925,7 @@ def evaluate_host_recovery_mean(
 
 
 @timed
-def evaluate_host_richness_survival(
+def evaluate_host_richness_exceedance(
     deficit_grid: FloatArray | float,
     lambda_tr: float,
     z_eff: float,
@@ -1115,7 +1117,7 @@ __all__ = [
     "SatelliteProfileConfig",
     "SkyMaskAttenuationConfig",
     "evaluate_host_recovery_mean",
-    "evaluate_host_richness_survival",
+    "evaluate_host_richness_exceedance",
     "projected_satellite_profile",
     "satellite_scale_radius_from_halo_mass",
 ]

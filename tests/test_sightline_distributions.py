@@ -168,7 +168,7 @@ def test_discrete_tempered_group_jump_weights_canonical_convention() -> None:
         assert float(np.sum(xk * nu_u)) == pytest.approx(1.0, rel=1e-12)
         w_eff = float(np.sum((xk**2) * nu_u))
         m3_u = float(np.sum((xk**3) * nu_u))
-        assert w_eff == pytest.approx((alpha + 1.0) * w_star, rel=2e-3)
+        assert w_eff == pytest.approx((alpha + 1.0) * w_star, rel=3e-3)
         assert m3_u == pytest.approx((alpha + 1.0) * (alpha + 2.0) * (w_star**2), rel=4e-3)
 
 

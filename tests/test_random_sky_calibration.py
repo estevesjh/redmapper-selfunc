@@ -397,6 +397,35 @@ def test_synthetic_monte_carlo_blind_recovery() -> None:
     assert math.isclose(sum(handoff["p_1g_weights"]), 1.0, abs_tol=1e-13)
     assert res.to_sightline_kernel_config_dict(w_max_grp=20.0)["w_max_grp"] == 20.0
 
+    # Verify direct Step 1 -> Step 2 handoff with zero manual remapping and single jump builder
+    from redmapper_selfunc.selection import random_sky_calibration as rsc_mod
+    from redmapper_selfunc.selection import sightline_distributions as sd_mod
+
+    assert sd_mod.discrete_tempered_group_jump_weights is rsc_mod.discrete_tempered_group_jump_weights
+
+    step2_cfg = res.to_sightline_kernel_config()
+    step2_parsed = sd_mod.parse_sightline_distribution_config(res.to_sightline_kernel_config_dict())
+    assert step2_cfg == step2_parsed
+
+    step2_res = sd_mod.evaluate_sightline_distribution(
+        mu_2h=res.lambda_rnd,
+        config=step2_cfg,
+        d_lambda=jump.dw,
+    )
+    step1_var_tot = res.var_1g + res.var_grp + res.var_lss
+    assert step2_res.mean == pytest.approx(res.lambda_rnd, rel=1e-10)
+    assert step2_res.variance == pytest.approx(step1_var_tot, rel=1e-4)
+    assert float(step2_res.exceedance_at(15.0)) == pytest.approx(res.tail_prob_ge15_model, abs=2e-3)
+
+    # Rank-truncated percolation handoff (w_max_grp=20.0) reduces variance cleanly
+    step2_trunc = sd_mod.evaluate_sightline_distribution(
+        mu_2h=res.lambda_rnd,
+        config=res.to_sightline_kernel_config(w_max_grp=20.0),
+        d_lambda=jump.dw,
+    )
+    assert step2_trunc.mean == pytest.approx(res.lambda_rnd, rel=1e-10)
+    assert step2_trunc.variance < step2_res.variance
+
     # Also verify 2-parameter variance-locked mode succeeds cleanly
     res_lock = calibrate_random_sky_cox_levy(
         sample,

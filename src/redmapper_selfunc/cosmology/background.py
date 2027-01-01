@@ -14,7 +14,7 @@ Note:
 from __future__ import annotations
 
 import math
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from typing import Literal
 
 import numpy as np
@@ -60,7 +60,6 @@ class CosmologyBundle:
     two_halo_nonlinear: TwoHaloTerm
     bias_model: BiasModel
     dist_model: ComovingDistance
-    _xi_cache: dict[tuple[float, bool], TwoHaloTerm] = field(default_factory=dict, repr=False)
 
     @property
     def h(self) -> float:
@@ -94,20 +93,11 @@ class CosmologyBundle:
     ) -> FloatArray:
         """3D matter correlation function xi_mm(r, z) at comoving r in h^-1 Mpc.
 
-        Evaluated via CLensPy ``TwoHaloTerm`` using either the nonlinear (Halofit)
-        or linear matter power spectrum in the bundle's fiducial cosmology.
+        Convenience wrapper delegating directly to :meth:`xi_mm_3d_hiMpc` in
+        this bundle's fiducial cosmology.
         """
-        z_key = round(float(z_eff), 6)
-        key = (z_key, bool(nonlinear))
-        th = self._xi_cache.get(key)
-        if th is None:
-            pk_grid = self.pk_nl if nonlinear else self.pk_lin
-            pk_z = pk_grid(pk_grid.k, z=z_key)
-            th = TwoHaloTerm(pk_grid.k, pk_z, zvec=z_key)
-            self._xi_cache[key] = th
-        r_arr = np.asarray(r_hiMpc, dtype=np.float64)
-        r_mpc = np.clip(r_arr / self.h, 0.05, 450.0)
-        return np.asarray(th.xi(r_mpc.ravel(), z_key), dtype=np.float64).reshape(r_arr.shape)
+        power_spectrum: Literal["nonlinear", "linear"] = "nonlinear" if nonlinear else "linear"
+        return self.xi_mm_3d_hiMpc(r_hiMpc, z_eff, power_spectrum=power_spectrum)
 
     def xi_mm_3d_hiMpc(
         self,
