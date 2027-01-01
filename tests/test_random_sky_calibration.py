@@ -22,6 +22,7 @@ from redmapper_selfunc.selection import (
     calibrate_random_sky_cox_levy,
     compute_single_galaxy_jump_distribution,
     detrend_random_richness_vs_redshift,
+    discrete_tempered_group_jump_weights,
     evaluate_cox_levy_lognormal_pdf,
     extrapolate_disjoint_pair_lss_variance,
     redmapper_schechter_luminosity_filter,
@@ -200,13 +201,58 @@ def test_swappable_lss_extrapolation_cosmo_and_zero_drift_exppl() -> None:
 
     exppl_cfg_a = CosmologyFreeExpPLConfig(n_mc_pairs=8000)
     exppl_cfg_b = CosmologyFreeExpPLConfig(n_mc_pairs=8000)
+    exppl_explicit_pi = CosmologyFreeExpPLConfig(sigma_pi_hiMpc=180.0, n_mc_pairs=8000)
     res_free_a = extrapolate_disjoint_pair_lss_variance(sample, exppl_cfg_a)
     res_free_b = extrapolate_disjoint_pair_lss_variance(sample, exppl_cfg_b)
+    res_free_pi = extrapolate_disjoint_pair_lss_variance(sample, exppl_explicit_pi)
     assert res_free_a.alpha_lss > 1.0
     assert res_free_a.b_bar_lambda is None
-    assert res_free_a.cosmology_note == "cosmology-free ExpPL (zero S_8 dependence)"
+    assert "fixed flat Omega_m0=0.30 geometric dchi/dz" in res_free_a.cosmology_note
+    assert "explicit sigma_pi_hiMpc" in res_free_pi.cosmology_note
+    assert res_free_pi.alpha_lss > 1.0
+    assert res_free_pi.b_bar_lambda is None
     assert abs(res_free_a.alpha_lss - res_free_b.alpha_lss) == 0.0
     assert abs(res_free_a.sigma_lss_sq - res_free_b.sigma_lss_sq) == 0.0
+
+
+def test_discrete_tempered_group_jump_weights_exact_cell_integration() -> None:
+    dx = 0.05
+    n_fft = 4096
+    x_grid = np.arange(n_fft, dtype=np.float64) * dx
+    w_star = 3.8
+
+    weffs: dict[float, float] = {}
+    for alpha in (-0.50, -0.20, -0.001, 0.0, 0.001, 0.50, 1.50, 4.0):
+        nu = discrete_tempered_group_jump_weights(dx, n_fft, alpha, w_star)
+        assert nu.shape == (n_fft,)
+        assert nu[0] == 0.0
+        assert np.all(nu >= 0.0)
+        assert math.isclose(float(np.sum(x_grid * nu)), 1.0, rel_tol=1e-13, abs_tol=1e-14)
+        weff = float(np.sum((x_grid**2) * nu))
+        weffs[alpha] = weff
+        expected = (alpha + 1.0) * w_star
+        assert math.isclose(weff, expected, rel_tol=3e-3)
+
+    # Smooth continuity across alpha_grp = 0 (no tempered-Gamma discontinuity at 0+)
+    assert abs(weffs[0.001] - weffs[0.0]) < 0.01
+    assert abs(weffs[-0.001] - weffs[0.0]) < 0.01
+
+    # Upper rank truncation lowers dispersion; lower truncation raises dispersion
+    nu_hi = discrete_tempered_group_jump_weights(dx, n_fft, -0.20, w_star, w_max_grp=10.0)
+    assert math.isclose(float(np.sum(x_grid * nu_hi)), 1.0, rel_tol=1e-13)
+    assert np.all(nu_hi[x_grid > 10.0 + 0.5 * dx] == 0.0)
+    assert float(np.sum((x_grid**2) * nu_hi)) < weffs[-0.20]
+
+    nu_lo = discrete_tempered_group_jump_weights(dx, n_fft, -0.20, w_star, w_min_grp=0.5)
+    assert math.isclose(float(np.sum(x_grid * nu_lo)), 1.0, rel_tol=1e-13)
+    assert np.all(nu_lo[x_grid < 0.5 - 0.5 * dx] == 0.0)
+    assert float(np.sum((x_grid**2) * nu_lo)) > weffs[-0.20]
+
+    # Out-of-domain alpha_grp rejected
+    with pytest.raises(ValueError):
+        discrete_tempered_group_jump_weights(dx, n_fft, -0.75, w_star)
+    with pytest.raises(ValueError):
+        discrete_tempered_group_jump_weights(dx, n_fft, 4.1, w_star)
 
 
 def test_cox_levy_pdf_exact_moment_conservation() -> None:
@@ -279,10 +325,8 @@ def test_synthetic_monte_carlo_blind_recovery() -> None:
     )
     x_grid = ev_true.x_grid
     xk = x_grid[1:]
-    lnu = (alpha_grp_true - 1.0) * np.log(xk) - xk / w_star_true
-    lnu -= float(np.max(lnu))
-    nu_k = np.exp(lnu)
-    nu_k /= float(np.sum(nu_k * xk))
+    nu_unit = discrete_tempered_group_jump_weights(jump.dw, 2048, alpha_grp_true, w_star_true)
+    nu_k = nu_unit[1:]
     rate_grp_unit = float(np.sum(nu_k))
     p_grp_jump = nu_k / rate_grp_unit
 
@@ -328,6 +372,30 @@ def test_synthetic_monte_carlo_blind_recovery() -> None:
     assert math.isclose(res.var_grp, ev_true.var_grp, rel_tol=0.10)
     assert res.ks_stat < 0.015
     assert math.isclose(res.tail_prob_ge15_model, res.tail_prob_ge15_obs, rel_tol=0.12, abs_tol=0.005)
+
+    # Verify Step 1 -> Step 2 zero-remapping handoff dict
+    handoff = res.to_sightline_kernel_config_dict()
+    assert set(handoff.keys()) == {
+        "kernel_type",
+        "alpha_grp",
+        "w_star_grp",
+        "f_1g",
+        "sigma_lss_sq",
+        "p_1g_grid",
+        "p_1g_weights",
+        "w_min_grp",
+        "w_max_grp",
+    }
+    assert handoff["kernel_type"] == "cox_levy_lognormal"
+    assert handoff["alpha_grp"] == res.alpha_grp
+    assert handoff["w_star_grp"] == res.w_star_grp
+    assert handoff["f_1g"] == res.f_1g
+    assert handoff["sigma_lss_sq"] == res.sigma_lss_sq
+    assert handoff["w_min_grp"] == 0.0
+    assert handoff["w_max_grp"] is None
+    assert len(handoff["p_1g_grid"]) == jump.w_grid.size
+    assert math.isclose(sum(handoff["p_1g_weights"]), 1.0, abs_tol=1e-13)
+    assert res.to_sightline_kernel_config_dict(w_max_grp=20.0)["w_max_grp"] == 20.0
 
     # Also verify 2-parameter variance-locked mode succeeds cleanly
     res_lock = calibrate_random_sky_cox_levy(

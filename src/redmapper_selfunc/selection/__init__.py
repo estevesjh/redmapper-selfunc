@@ -18,6 +18,7 @@ from redmapper_selfunc.selection.random_sky_calibration import (
     RedshiftDetrendResult,
     calibrate_random_sky_cox_levy,
     detrend_random_richness_vs_redshift,
+    discrete_tempered_group_jump_weights,
     evaluate_cox_levy_lognormal_pdf,
     extrapolate_disjoint_pair_lss_variance,
 )
@@ -79,6 +80,7 @@ __all__ = [
     "compute_single_galaxy_jump_distribution_from_redmapper",
     "corr_1h_2h_to_log_rho12",
     "detrend_random_richness_vs_redshift",
+    "discrete_tempered_group_jump_weights",
     "eval_sightline_kernel_params",
     "eval_uncorrelated_kernel_params",
     "evaluate_cox_levy_lognormal_pdf",
