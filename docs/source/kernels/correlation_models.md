@@ -2,7 +2,7 @@
 
 `Python` · `redmapper-selfunc` (`src/redmapper_selfunc/kernels/correlation_models.py`) · `Layer 2: Kernels` · `~1–3 ms / call`
 
-Unified 3D spatial correlation backends and window-convolution operators shared by both the random-sightline richness auto-correlation $\xi_{\lambda\lambda}(R, \pi)$ and the cluster–richness cross-correlation $\xi_{c\lambda}(R, \pi)$. Supports both a cosmology-dependent `CLensPy` halo-model backend and two cosmology-free empirical 3D kernels (`ExpPL` and `TwoComp`) with zero cosmological circularity.
+Unified 3D spatial correlation backends, exact window-convolution operators, and blind calibration fitters shared by both the random-sightline richness auto-correlation $\xi_{\lambda\lambda}(R, \pi)$ and the cluster–richness cross-correlation $\xi_{c\lambda}(R, \pi)$. Supports both a cosmology-dependent `CLensPy` halo-model backend and two cosmology-free empirical 3D kernels (`ExpPL` and `TwoComp`) with zero cosmological circularity.
 
 ## Nomenclature unification
 
@@ -22,30 +22,49 @@ $$
 
 Here $\langle \lambda(R, \pi) \rangle$ denotes the stacked cluster richness field at transverse comoving separation $R$ and line-of-sight separation $\pi$ (both in $h^{-1}\,\mathrm{Mpc}$), and $\lambda_{\mathrm{rnd}}(z)$ is the uncorrelated random-sightline richness.
 
-## Unified line-of-sight window $[w_z \ast w_z](\pi)$
+## Unified line-of-sight window $w_z(\pi)$ and exact $[w_z \ast w_z](\pi)$
 
-Both $\xi_{\lambda\lambda}$ and $\xi_{c\lambda}$ share a single line-of-sight configuration (`LineOfSightWindowConfig`) calibrated on $\xi_{\lambda\lambda}(0, \pi)$:
+`LineOfSightWindowConfig` parameterizes the normalized **single-sightline** line-of-sight window $w_z(\pi)$ entering $\xi_{c\lambda}(R, \pi)$ and constructs the pair window $[w_z \ast w_z](\pi)$ entering $\xi_{\lambda\lambda}(R, \pi)$ via exact analytic self-convolution:
 
 - **Single Gaussian (`gaussian`):**
 
 $$
+\begin{aligned}
+w_z(\pi)
+&= \mathcal{N}\!\left(\pi;\, 0, \sigma_{\pi,\mathrm{1w}}^2\right), \\
 [w_z \ast w_z](\pi)
-= \mathcal{N}\!\left(\pi;\, 0, \sigma_\pi^2\right).
+&= \mathcal{N}\!\left(\pi;\, 0, 2\,\sigma_{\pi,\mathrm{1w}}^2\right).
+\end{aligned}
 $$
 
 - **Two-Gaussian core plus wings (`two_gaussian`):**
 
 $$
 \begin{aligned}
-[w_z \ast w_z](\pi)
-&= (1 - f_{\mathrm{bg/fg}})\,
-   \mathcal{N}\!\left(\pi;\, 0, \sigma_{w,\mathrm{core}}^2\right) \\
-&\quad + f_{\mathrm{bg/fg}}\,
-   \mathcal{N}\!\left(\pi;\, 0, \sigma_{w,\mathrm{bg/fg}}^2\right).
+w_z(\pi)
+&= (1 - f_{\mathrm{wing}})\,
+   \mathcal{N}\!\left(\pi;\, 0, \sigma_{\mathrm{core,1w}}^2\right) \\
+&\quad + f_{\mathrm{wing}}\,
+   \mathcal{N}\!\left(\pi;\, 0, \sigma_{\mathrm{wing,1w}}^2\right),
 \end{aligned}
 $$
 
-The corresponding single-sightline window $w_z(\pi)$ entering $\xi_{c\lambda}(R, \pi)$ scales each Gaussian component width by $1 / \sqrt{2}$, preserving unit normalization and $\mathrm{Var}(w_z) = \tfrac{1}{2}\mathrm{Var}(w_z \ast w_z)$.
+whose exact analytic self-convolution is the 3-Gaussian mixture
+
+$$
+\begin{aligned}
+[w_z \ast w_z](\pi)
+&= (1 - f_{\mathrm{wing}})^2\,
+   \mathcal{N}\!\left(\pi;\, 0, 2\,\sigma_{\mathrm{core,1w}}^2\right) \\
+&\quad + 2\,f_{\mathrm{wing}}(1 - f_{\mathrm{wing}})\,
+   \mathcal{N}\!\left(\pi;\, 0,
+     \sigma_{\mathrm{core,1w}}^2 + \sigma_{\mathrm{wing,1w}}^2\right) \\
+&\quad + f_{\mathrm{wing}}^2\,
+   \mathcal{N}\!\left(\pi;\, 0, 2\,\sigma_{\mathrm{wing,1w}}^2\right).
+\end{aligned}
+$$
+
+This guarantees exact self-consistency between single-sightline and pair-sightline projections: $\int [w_z \ast w_z](\pi)\,\mathrm{d}\pi = 1$ and $\mathrm{Var}(w_z \ast w_z) = 2\,\mathrm{Var}(w_z)$ identically.
 
 ## Swappable 3D correlation backends
 
@@ -138,11 +157,31 @@ $$
 
 where $I_{\mathrm{ex}}(R;\, R_{\mathrm{ex}}) = [W_\lambda \ast w_z \ast \Theta(R_{\mathrm{ex}} - r)](R, 0)$ is the window-averaged excluded-sphere fraction.
 
+## Strictly blind calibration fitters
+
+Two zero-cosmology fitters calibrate the empirical 3D correlation shape and inner satellite concentration directly from survey stacks without halo masses or `CLensPy`:
+
+1. **`fit_exppl_from_xi_lambda_lambda`:** fits `(amplitude, gamma)` of `ExpPLCorrelationConfig` to displaced-aperture random-sky $\xi_{\lambda\lambda}(R, 0)$, automatically enforcing the strictly disjoint pair cut $R > 2\,R_{\mathrm{ap}}$ (zero shared galaxies).
+2. **`fit_satellite_scale_radius_from_inner_xi_cl`:** fits the physical satellite NFW scale radius $r_{s,\mathrm{phys}}$ and 1-halo amplitude $A_{\mathrm{1h}}$ to the inner core ($0 < R \le R_\lambda$) of stacked $\xi_{c\lambda}(R)$ using the exact 3D-truncated projected NFW profile ($x = R_{\mathrm{phys}} / r_{s,\mathrm{phys}}$, $\tau = r_{\mathrm{trunc,phys}} / r_{s,\mathrm{phys}}$, $R_{\mathrm{phys}} = R / (1 + z_{\mathrm{eff}})$):
+
+$$
+\xi_{c\lambda}^{\mathrm{1h}}(R)
+= A_{\mathrm{1h}}\,
+  f_{\mathrm{trunc}}\!\left(
+    \frac{R_{\mathrm{phys}}}{r_{s,\mathrm{phys}}};\,
+    \frac{r_{\mathrm{trunc,phys}}}{r_{s,\mathrm{phys}}}
+  \right),
+$$
+
+with $f_{\mathrm{trunc}}(x;\, \tau) = 0$ for $x \ge \tau$ and smooth $x = 1$ limit $\sqrt{\tau^2 - 1}\,(\tau + 2) / [3(\tau + 1)^2]$.
+
 ## Configuration options
 
 | Class / Field | Meaning | Units | Default |
 | :--- | :--- | :--- | :--- |
-| `LineOfSightWindowConfig.window_type` | `gaussian` or `two_gaussian` | — | `gaussian` |
+| `LineOfSightWindowConfig.window_type` | `gaussian` or `two_gaussian` single-sightline $w_z(\pi)$ | — | `gaussian` |
+| `LineOfSightWindowConfig.sigma_pi_1w_hiMpc` | Single-sightline Gaussian width $\sigma_{\pi,\mathrm{1w}}$ | $h^{-1}\,\mathrm{Mpc}$ | `60.0` |
+| `LineOfSightWindowConfig.sigma_core_1w_hiMpc`, `sigma_wing_1w_hiMpc`, `f_wing` | Two-Gaussian single-sightline core, wing, and wing fraction | $h^{-1}\,\mathrm{Mpc}$, — | `None`, `None`, `0.0` |
 | `MeasuredRichnessBiasConfig.b_bar_lambda` | Measured constant $\bar{b}_\lambda$ | — | required |
 | `PowerLawRichnessBiasConfig.b_piv`, `gamma_z`, `z_piv` | Parametric $\bar{b}_\lambda(z)$ curve | — | required, `0.0`, `0.45` |
 | `CosmologyDependentCorrelationConfig.power_spectrum` | `nonlinear` or `linear` $P(k)$ | — | `nonlinear` |
@@ -150,11 +189,19 @@ where $I_{\mathrm{ex}}(R;\, R_{\mathrm{ex}}) = [W_\lambda \ast w_z \ast \Theta(R
 | `ExpPLCorrelationConfig.r_0_hiMpc`, `r_cut_hiMpc` | `ExpPL` pivot and cutoff scales | $h^{-1}\,\mathrm{Mpc}$ | `10.0`, `60.0` |
 | `TwoCompEmpiricalCorrelationConfig.r_1h_hiMpc` | Plummer 1-halo core radius $r_{\mathrm{1h}}$ | $h^{-1}\,\mathrm{Mpc}$ | `0.5` |
 
-## API reference
+## Public API
 
-```{eval-rst}
-.. automodule:: redmapper_selfunc.kernels.correlation_models
-   :members:
-   :undoc-members:
-   :show-inheritance:
-```
+| Symbol | Kind | Summary |
+| :--- | :--- | :--- |
+| `LineOfSightWindowConfig` | Pydantic model | Single-sightline $w_z(\pi)$ config (`gaussian` or `two_gaussian`) with exact self-convolution to $[w_z \ast w_z](\pi)$. |
+| `MeasuredRichnessBiasConfig`, `PowerLawRichnessBiasConfig`, `RichnessBiasConfig` | Pydantic union | Shared richness-weighted bias $\bar{b}_\lambda(z)$ schema (`source="measured"` or `"power_law"`). |
+| `CosmologyDependentCorrelationConfig` | Pydantic model | `CLensPy` nonlinear/linear halo-model backend accepting `CosmologyConfig` or Astropy `FlatLambdaCDM`. |
+| `ExpPLCorrelationConfig`, `TwoCompEmpiricalCorrelationConfig`, `SpatialCorrelationModelConfig` | Pydantic union | Cosmology-free empirical 3D kernels (`ExpPL`, Plummer + `ExpPL`) and swappable discriminated union. |
+| `evaluate_los_single_window`, `evaluate_los_pair_window` | Functions | Evaluate $w_z(\pi)$ and exact self-convolved $[w_z \ast w_z](\pi)$ in $h\,\mathrm{Mpc}^{-1}$. |
+| `evaluate_xi_3d_hiMpc`, `evaluate_excluded_sphere_fraction` | Functions | Evaluate 3D $\xi(r)$ components (`two_halo`, `one_halo`, `total`) and window-averaged $I_{\mathrm{ex}}(R, \pi;\, R_{\mathrm{excl}})$. |
+| `evaluate_xi_lambda_lambda_lss` | Function (`@timed`) | Double-window $[W_\lambda \ast W_\lambda \ast (w_z \ast w_z) \ast \xi](R, \pi)$ for $\xi_{\lambda\lambda}^{\mathrm{lss}}$. |
+| `evaluate_xi_cluster_lambda_2h` | Function (`@timed`) | Single-window halo-excluded $[W_\lambda \ast w_z \ast \xi_{\mathrm{ex}}](R, \pi)$ for $\xi_{c\lambda}^{\mathrm{2h}}$. |
+| `predict_mean_sightline_richness` | Function (`@timed`) | Predict $\mu_{\mathrm{2h}}$ via halo model, direct empirical model, or $[2, 3]\,R_\lambda$ outer-ring inward transfer. |
+| `fit_shared_richness_bias_from_correlations` | Function (`@timed`) | Fit the single shared $\bar{b}_\lambda(z)$ jointly to $(\xi_{\lambda\lambda}, \xi_{c\lambda})$ or either observable alone. |
+| `fit_exppl_from_xi_lambda_lambda` | Function (`@timed`) | Blindly fit cosmology-free `ExpPL` `(amplitude, gamma)` to disjoint-aperture ($R > 2\,R_{\mathrm{ap}}$) $\xi_{\lambda\lambda}(R, 0)$. |
+| `truncated_nfw_projected_profile`, `fit_satellite_scale_radius_from_inner_xi_cl` | Functions | Exact 3D-truncated projected NFW profile and blind inner-core $(r_{s,\mathrm{phys}}, A_{\mathrm{1h}}, \chi^2_{\mathrm{red}})$ fitter. |
