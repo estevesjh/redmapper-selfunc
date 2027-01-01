@@ -675,9 +675,18 @@ def _eval_membership_given_sigma_nfw(
         max_mag = m_star - 2.5 * math.log10(lval_ref)
         m_lo = max(m_star - 3.5, 12.2)
         m_hi = max_mag + 0.25
-        u01, w01 = _gl_01(cfg.n_mag_quad)
-        m_nodes = m_lo + (m_hi - m_lo) * u01
-        dm_w = (m_hi - m_lo) * w01
+        # Split Gauss-Legendre quadrature cleanly at max_mag so the sharp theta_i(m) taper
+        # across max_mag never loses ~6% of the bound-richness Schechter integral [m_lo, max_mag].
+        n_main = max(cfg.n_mag_quad, 8)
+        n_tail = 4
+        u_main, w_main = _gl_01(n_main)
+        u_tail, w_tail = _gl_01(n_tail)
+        m_main = m_lo + (max_mag - m_lo) * u_main
+        dm_main = (max_mag - m_lo) * w_main
+        m_tail = max_mag + (m_hi - max_mag) * u_tail
+        dm_tail = (m_hi - max_mag) * w_tail
+        m_nodes = np.concatenate([m_main, m_tail])
+        dm_w = np.concatenate([dm_main, dm_tail])
 
         z_idx = int(zredstr.zindex(float(z_eff)))
         m_idx = int(zredstr.lumrefmagindex(max_mag))
@@ -688,8 +697,7 @@ def _eval_membership_given_sigma_nfw(
         # Normalize Schechter weights strictly over the bound-richness luminosity range m <= max_mag
         # (L >= L_ref) so adding the soft faint buffer [max_mag, m_hi] never dilutes A_lambda.
         w_m = phi_m * dm_w
-        in_ref = m_nodes <= max_mag
-        w_ref_sum = float(np.sum(w_m[in_ref])) if np.any(in_ref) else float(np.sum(w_m))
+        w_ref_sum = float(np.sum(w_m[:n_main]))
         if w_ref_sum > 0.0:
             w_m = w_m / w_ref_sum
 
