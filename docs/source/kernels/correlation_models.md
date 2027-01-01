@@ -150,11 +150,25 @@ where $I_{\mathrm{ex}}(R;\, R_{\mathrm{ex}}) = [W_\lambda \ast w_z \ast \Theta(R
 | `ExpPLCorrelationConfig.r_0_hiMpc`, `r_cut_hiMpc` | `ExpPL` pivot and cutoff scales | $h^{-1}\,\mathrm{Mpc}$ | `10.0`, `60.0` |
 | `TwoCompEmpiricalCorrelationConfig.r_1h_hiMpc` | Plummer 1-halo core radius $r_{\mathrm{1h}}$ | $h^{-1}\,\mathrm{Mpc}$ | `0.5` |
 
-## API reference
+## Public API
 
-```{eval-rst}
-.. automodule:: redmapper_selfunc.kernels.correlation_models
-   :members:
-   :undoc-members:
-   :show-inheritance:
-```
+| Symbol | Kind | Role |
+| :--- | :--- | :--- |
+| `LineOfSightWindowConfig` | Pydantic `BaseModel` | Unified Gaussian or two-Gaussian line-of-sight pair window $[w_z \ast w_z](\pi)$ |
+| `MeasuredRichnessBiasConfig` | Pydantic `BaseModel` | Measured constant richness bias $\bar{b}_\lambda$ for a redshift slice |
+| `PowerLawRichnessBiasConfig` | Pydantic `BaseModel` | Parametric redshift evolution $\bar{b}_\lambda(z) = b_{\mathrm{piv}}[(1+z)/(1+z_{\mathrm{piv}})]^{\gamma_z}$ |
+| `CosmologyDependentCorrelationConfig` | Pydantic `BaseModel` | `CLensPy` linear/nonlinear $\xi_{\mathrm{mm}}(r, z)$ + Tinker (2010) bias backend |
+| `ExpPLCorrelationConfig` | Pydantic `BaseModel` | Cosmology-free exponentially cut power-law 3D correlation backend |
+| `TwoCompEmpiricalCorrelationConfig` | Pydantic `BaseModel` | Cosmology-free Plummer 1-halo + `ExpPL` 2-halo 3D correlation backend |
+| `MeanSightlineRichnessResult` | Dataclass | Predicted mean sightline richness $\mu_{\mathrm{2h}}$, transfer ratio, and metadata |
+| `RichnessBiasFitResult` | Dataclass | Joint or single-observable fit result for shared $\bar{b}_\lambda$ |
+| `evaluate_los_pair_window` | Function | Evaluate normalized pair window $[w_z \ast w_z](\pi)$ |
+| `evaluate_los_single_window` | Function | Evaluate normalized single-sightline window $w_z(\pi)$ |
+| `evaluate_richness_bias` | Function | Evaluate shared richness bias $\bar{b}_\lambda(z)$ |
+| `comoving_virial_exclusion_radius_hiMpc` | Function | Cosmology-free comoving virial exclusion radius $R_{\mathrm{ex}}(\lambda_{\mathrm{1h}})$ |
+| `evaluate_xi_3d_hiMpc` | Function | Evaluate 3D correlation $\xi(r)$ in comoving $h^{-1}\,\mathrm{Mpc}$ |
+| `evaluate_excluded_sphere_fraction` | Function | Window-averaged excluded-sphere fraction $I_{\mathrm{ex}}(R, \pi; R_{\mathrm{excl}})$ |
+| `evaluate_xi_lambda_lambda_lss` | Function (`@timed`) | Double-aperture LSS auto-correlation $\xi_{\lambda\lambda}^{\mathrm{lss}}(R, \pi)$ |
+| `evaluate_xi_cluster_lambda_2h` | Function (`@timed`) | Cluster–richness 2-halo cross-correlation $\xi_{c\lambda}^{\mathrm{2h}}(R, \pi)$ |
+| `predict_mean_sightline_richness` | Function (`@timed`) | Predict $\mu_{\mathrm{2h}}$ directly or via member-free outer-ring inward transfer |
+| `fit_shared_richness_bias_from_correlations` | Function (`@timed`) | Fit shared $\bar{b}_\lambda$ jointly to $\xi_{\lambda\lambda}$ and $\xi_{c\lambda}$ |
