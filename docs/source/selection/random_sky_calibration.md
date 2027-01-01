@@ -94,22 +94,22 @@ $$
   \exp\!\left(-\frac{r}{r_{\mathrm{cut}}}\right),
 $$
 
-  with defaults $r_0 = 10\,h^{-1}\,\mathrm{Mpc}$, $\gamma = 1.63$, and $r_{\mathrm{cut}} = 60\,h^{-1}\,\mathrm{Mpc}$. Never invokes `CLensPy` power spectra, halo bias, or cosmological distances, returns `b_bar_lambda = None`, and exhibits zero $S_8$ dependence.
+  with defaults $r_0 = 10\,h^{-1}\,\mathrm{Mpc}$, $\gamma = 1.63$, and $r_{\mathrm{cut}} = 60\,h^{-1}\,\mathrm{Mpc}$. This mode removes $P(k)$, $S_8$, the halo mass function, and halo bias completely and returns `b_bar_lambda = None`. When `sigma_pi_hiMpc` is omitted, a fixed flat $\Omega_{m,0} = 0.30$ geometric distance conversion maps `sigma_z_los` to comoving $h^{-1}\,\mathrm{Mpc}$; supplying an explicit `sigma_pi_hiMpc` removes even that geometric distance conversion.
 
 ### 3. 1D FFT Cox–Lévy + Log-Normal PDF and Multinomial MLE
 
-On the uniform richness grid $x_k = k\,\Delta w$ ($k = 0, \dots, N_{\mathrm{FFT}} - 1$), single-galaxy halos carry mean richness $\lambda_{\mathrm{rnd,1g}} = f_{\mathrm{1g}}\,\lambda_{\mathrm{rnd}}$ with fixed jump shape $p_{\mathrm{1g}}(w)$, while galaxy groups carry mean richness $\lambda_{\mathrm{rnd,grp}} = (1 - f_{\mathrm{1g}})\,\lambda_{\mathrm{rnd}}$ via a discrete tempered-stable ($\alpha_{\mathrm{grp}} \le 0$) or tempered-Gamma ($\alpha_{\mathrm{grp}} > 0$) jump measure:
+On the uniform richness grid $x_k = k\,\Delta w$ ($k = 0, \dots, N_{\mathrm{FFT}} - 1$), single-galaxy halos carry mean richness $\lambda_{\mathrm{rnd,1g}} = f_{\mathrm{1g}}\,\lambda_{\mathrm{rnd}}$ with fixed jump shape $p_{\mathrm{1g}}(w)$, while galaxy groups carry mean richness $\lambda_{\mathrm{rnd,grp}} = (1 - f_{\mathrm{1g}})\,\lambda_{\mathrm{rnd}}$ via the canonical galaxy-group Lévy jump measure on $\alpha_{\mathrm{grp}} \in (-0.75, 4.0]$ ($\alpha_{\mathrm{grp}} > 0$ tempered Gamma; $-0.75 < \alpha_{\mathrm{grp}} \le 0$ tempered stable of index $-\alpha_{\mathrm{grp}}$), with optional lower and upper rank truncations `w_min_grp` and `w_max_grp`:
 
 $$
-\nu_{\mathrm{grp}}(x_k)
-\propto x_k^{\alpha_{\mathrm{grp}} - 1}\,
-        \exp\!\left(-\frac{x_k}{w_{\star,\mathrm{grp}}}\right),
+\nu_{\mathrm{grp}}(\mathrm{d}w)
+\propto w^{\alpha_{\mathrm{grp}} - 1}\,
+        \exp\!\left(-\frac{w}{w_{\star,\mathrm{grp}}}\right)\,\mathrm{d}w,
 \qquad
 \sum_{k \ge 1} x_k\,\nu_{\mathrm{grp}}(x_k)
 = \lambda_{\mathrm{rnd,grp}}.
 $$
 
-Its exact discrete variance and third central moment are
+Exact cell integration of the richness-weighted measure $w\,\nu_{\mathrm{grp}}(\mathrm{d}w)$ via `gammainc(1 + alpha_grp, ...)` in `discrete_tempered_group_jump_weights` ensures exact continuity across $\alpha_{\mathrm{grp}} = 0$ and bit-for-bit parity with Step 2's `CoxLevyLogNormalKernelConfig`. Its exact discrete variance and third central moment are
 
 $$
 \begin{aligned}
@@ -121,20 +121,21 @@ $$
 \end{aligned}
 $$
 
-Subordinating the combined compound-Poisson exponent $\psi(\omega) = \psi_{\mathrm{1g}}(\omega) + \psi_{\mathrm{grp}}(\omega)$ by a 1-bias Log-Normal LSS density factor $Y = \exp(s\,Z - \tfrac{1}{2} s^2)$ with $s^2 = \ln(1 + \sigma_{\mathrm{lss}}^2)$ yields the exact characteristic function
+Subordinating the combined compound-Poisson log-characteristic function $\ln \Phi_{\mathrm{cp}}(\omega) = \ln \Phi_{\mathrm{1g}}(\omega) + \ln \Phi_{\mathrm{grp}}(\omega)$ by a 1-bias Log-Normal LSS density factor $Y = \exp(s\,Z - \tfrac{1}{2} s^2)$ with $s^2 = \ln(1 + \sigma_{\mathrm{lss}}^2)$ yields the exact characteristic function
 
 $$
 \begin{aligned}
-\varphi(\omega)
+\Phi(\omega)
 &= \mathbb{E}_Y\!\Bigl[
      \exp\!\bigl(
-       Y\,[\psi_{\mathrm{1g}}(\omega) + \psi_{\mathrm{grp}}(\omega)]
+       Y\,[\ln \Phi_{\mathrm{1g}}(\omega)
+         + \ln \Phi_{\mathrm{grp}}(\omega)]
      \bigr)
    \Bigr],
 \end{aligned}
 $$
 
-evaluated via 32-node Gauss–Hermite quadrature, optionally averaged across 5 Gauss–Legendre nodes of $\bar{\lambda}_{\mathrm{rnd}}(z)$, and inverted via `np.fft.irfft`. Fitting the empirical histogram $P(\lambda_{\mathrm{rnd}})$ by Multinomial MLE constrains $(f_{\mathrm{1g}}, \alpha_{\mathrm{grp}}, w_{\star,\mathrm{grp}})$ directly (or two parameters $(f_{\mathrm{1g}}, \alpha_{\mathrm{grp}})$ when `lock_variance=True` locks the variance via the within-slice variance or observable $\langle \sum_i w_i^2 \rangle$).
+evaluated via 32-node Gauss–Hermite quadrature, optionally averaged across 5 Gauss–Legendre nodes of $\bar{\lambda}_{\mathrm{rnd}}(z)$, and inverted via `np.fft.irfft`. Fitting the empirical histogram $P(\lambda_{\mathrm{rnd}})$ by Multinomial MLE constrains $(f_{\mathrm{1g}}, \alpha_{\mathrm{grp}}, w_{\star,\mathrm{grp}})$ directly (or two parameters $(f_{\mathrm{1g}}, \alpha_{\mathrm{grp}})$ when `lock_variance=True` locks the variance via the within-slice variance or observable $\langle \sum_i w_i^2 \rangle$). Calling `result.to_sightline_kernel_config_dict()` emits the exact dictionary consumed by Step 2's `CoxLevyLogNormalKernelConfig` with zero manual remapping.
 
 ## Blind inputs
 
@@ -168,13 +169,14 @@ evaluated via 32-node Gauss–Hermite quadrature, optionally averaged across 5 G
 | `RandomSkySightlineSample` | Pydantic `BaseModel` | Strictly blind random-sky observable input (`extra="forbid"`) |
 | `RedshiftDetrendResult` | Pydantic dataclass | Centered polynomial trend $\bar{\lambda}_{\mathrm{rnd}}(z)$ and detrended residuals |
 | `CosmologyDependentLssConfig` | Pydantic `BaseModel` | `CLensPy` LSS extrapolation (`nonlinear`/`linear`, fiducial cosmology) |
-| `CosmologyFreeExpPLConfig` | Pydantic `BaseModel` | Cosmology-free 3D ExpPL LSS extrapolation (zero $S_8$ dependence) |
+| `CosmologyFreeExpPLConfig` | Pydantic `BaseModel` | Cosmology-free 3D ExpPL LSS extrapolation (no $P(k)$/$S_8$/HMF/bias; optional explicit `sigma_pi_hiMpc`) |
 | `LssExtrapolationConfig` | Discriminated Union | Swappable `mode`-discriminated LSS extrapolation schema |
 | `LssExtrapolationResult` | Pydantic dataclass | Extrapolated $\alpha_{\mathrm{lss}}$, $\langle \lambda_{\mathrm{lss}}, \lambda_{\mathrm{lss}} \rangle$, $\sigma_{\mathrm{lss}}^2$, $\bar{b}_\lambda$, and `cosmology_note` |
 | `CoxLevyPdfEvaluation` | Pydantic dataclass | 1D FFT PMF on `x_grid` with exact variance and $\mu_{3,\mathrm{grp}}$ components |
-| `RandomSkyCalibrationConfig` | Pydantic `BaseModel` | Multinomial MLE, FFT grid, $z$-mixing, and variance-lock settings |
-| `RandomSkyCalibrationResult` | Pydantic dataclass | Complete Step-1 calibration outputs (`var_1g`, `var_grp`, `var_lss`, `mu3_grp`, `ks_stat`, tail probability) |
+| `RandomSkyCalibrationConfig` | Pydantic `BaseModel` | Multinomial MLE, FFT grid, $z$-mixing, truncation bounds, and variance-lock settings |
+| `RandomSkyCalibrationResult` | Pydantic dataclass | Complete Step-1 outputs plus `to_sightline_kernel_config_dict()` for Step 2 handoff |
 | `detrend_random_richness_vs_redshift` | Function | Blind polynomial detrending removing slice redshift gradients |
 | `extrapolate_disjoint_pair_lss_variance` | Function (`@timed`) | Disjoint-aperture ($R_{\mathrm{cal}} > 2\,R_{\mathrm{cut}}$) LSS extrapolation to zero separation |
+| `discrete_tempered_group_jump_weights` | Function | Exact cell-integrated galaxy-group Lévy weights matching Step 2 |
 | `evaluate_cox_levy_lognormal_pdf` | Function | 1D FFT Cox–Lévy + 1-bias Log-Normal PDF evaluator |
 | `calibrate_random_sky_cox_levy` | Function (`@timed`) | Full blind Step-1 Multinomial MLE random-sky calibrator |

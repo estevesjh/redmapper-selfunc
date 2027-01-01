@@ -28,6 +28,7 @@ from numpy.typing import NDArray
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 from pydantic.dataclasses import dataclass
 from scipy.optimize import minimize
+from scipy.special import gammainc
 
 from redmapper_selfunc.cosmology.background import (
     CosmologyBundle,
@@ -309,11 +310,15 @@ class CosmologyDependentLssConfig(BaseModel):
 
 
 class CosmologyFreeExpPLConfig(BaseModel):
-    """Cosmology-free 3D exponentially cut power-law LSS extrapolation (zero S_8 dependence).
+    """Cosmology-free 3D exponentially cut power-law LSS extrapolation.
 
-    Convolves ``xi_lss(r) = (r / r_0)^(-gamma) * exp(-r / r_cut)`` with the exact same
-    double-disc and line-of-sight projection window used in cosmology-dependent mode,
-    without calling ``CLensPy`` power spectra, halo bias, or cosmological distances.
+    Removes ``P(k)``, ``S_8``, the halo mass function, and halo bias completely by
+    convolving ``xi_lss(r) = (r / r_0)^(-gamma) * exp(-r / r_cut)`` with the exact
+    same double-disc and line-of-sight projection window used in cosmology-dependent
+    mode. When ``sigma_pi_hiMpc`` is ``None``, a fixed flat ``Omega_m0 = 0.30``
+    geometric distance conversion maps ``sigma_z_los`` to comoving ``h^-1 Mpc``;
+    supplying an explicit ``sigma_pi_hiMpc`` removes even that geometric distance
+    conversion.
 
     Attributes:
         mode: Discriminator literal ``"cosmology_free_exppl"``.
@@ -322,7 +327,8 @@ class CosmologyFreeExpPLConfig(BaseModel):
         r_cut_hiMpc: Large-scale exponential cutoff length r_cut in h^-1 Mpc.
         r_excl_hiMpc: Optional small-scale exclusion radius in comoving h^-1 Mpc.
         sigma_z_los: Core line-of-sight window width sigma_z in Delta z / (1 + z).
-        sigma_pi_hiMpc: Optional explicit comoving line-of-sight width in h^-1 Mpc.
+        sigma_pi_hiMpc: Optional explicit comoving line-of-sight width in h^-1 Mpc
+            (when set, eliminates even the fixed flat Omega_m0 = 0.30 geometric dchi/dz).
         wing_fraction: Optional weight of a broader second Gaussian line-of-sight wing.
         wing_sigma_ratio: Width multiplier sigma_{z,wing} / sigma_z when ``wing_fraction > 0``.
         n_mc_pairs: Deterministic Monte Carlo sample count for the 2D double-disc integral.
@@ -546,10 +552,18 @@ def extrapolate_disjoint_pair_lss_variance(
     else:
         if cfg.sigma_pi_hiMpc is not None:
             sigma_pi_single = float(cfg.sigma_pi_hiMpc)
+            cosmology_note = (
+                "cosmology-free ExpPL (zero P(k)/S_8/HMF/bias or geometric distance input; "
+                "explicit sigma_pi_hiMpc)"
+            )
         else:
-            # Fixed geometric conversion in h^-1 Mpc with zero dependence on caller cosmology
+            # Fixed flat Omega_m0 = 0.30 geometric dchi/dz in h^-1 Mpc (zero P(k)/S_8/HMF/bias)
             dchi_dz_geom = 2997.92458 / math.sqrt(0.30 * ((1.0 + z_eff) ** 3) + 0.70)
             sigma_pi_single = cfg.sigma_z_los * (1.0 + z_eff) * dchi_dz_geom
+            cosmology_note = (
+                "cosmology-free ExpPL (no P(k)/S_8/HMF/bias; "
+                "fixed flat Omega_m0=0.30 geometric dchi/dz)"
+            )
         r0 = float(cfg.r0_hiMpc)
         gamma_pl = float(cfg.gamma)
         r_cut_exp = float(cfg.r_cut_hiMpc)
@@ -579,7 +593,6 @@ def extrapolate_disjoint_pair_lss_variance(
         var_lss = max(alpha_lss * cov_lss_cal, 0.0)
         sigma_lss_sq = var_lss / max(lam_mean * lam_mean, 1e-12)
         b_bar_lambda = None
-        cosmology_note = "cosmology-free ExpPL (zero S_8 dependence)"
 
     return LssExtrapolationResult(
         mode=cfg.mode,
@@ -594,26 +607,109 @@ def extrapolate_disjoint_pair_lss_variance(
     )
 
 
+def discrete_tempered_group_jump_weights(
+    dx: float,
+    n_fft: int,
+    alpha_grp: float,
+    w_star_grp: float,
+    *,
+    w_min_grp: float | None = None,
+    w_max_grp: float | None = None,
+) -> FloatArray:
+    """Build exact cell-integrated discrete galaxy-group Levy jump weights on ``k * dx``.
+
+    Implements the canonical galaxy-group Levy jump measure
+
+    ``nu_grp(dw) ~ w^(alpha_grp - 1) * exp(-w / w_star_grp) dw``
+
+    for ``alpha_grp in (-0.75, 4.0]`` (tempered Gamma for ``alpha_grp > 0`` and
+    tempered stable of index ``-alpha_grp`` for ``-0.75 < alpha_grp <= 0``). Uses
+    exact richness-mass cell integration via ``scipy.special.gammainc(1 + alpha_grp, ...)``
+    on ``[e_lo, e_hi]`` clipped to ``[w_min_grp, w_max_grp]``, normalized so that
+    ``sum_{k >= 1} (k * dx) * nu_unit[k] == 1`` and ``nu_unit[0] == 0``.
+
+    Args:
+        dx: Uniform richness grid spacing Delta w > 0.
+        n_fft: Full 1D FFT grid length (>= 4).
+        alpha_grp: Canonical Levy power-law index in ``(-0.75, 4.0]``.
+        w_star_grp: Exponential tempering scale ``w_{*,grp} > 0``.
+        w_min_grp: Optional lower weight truncation (``>= 0``; ``None`` disables).
+        w_max_grp: Optional upper rank-truncation weight (``> w_min_grp``; ``None`` disables).
+
+    Returns:
+        Unit-richness discrete Levy jump weights ``nu_unit`` of shape ``(n_fft,)``
+        satisfying ``nu_unit[0] == 0`` and ``sum(x_grid * nu_unit) == 1``.
+
+    Raises:
+        ValueError: If grid, index, tempering scale, or truncation bounds are invalid or
+            yield zero integrated mass.
+    """
+    if dx <= 0.0:
+        raise ValueError(f"dx must be positive, got {dx}")
+    if n_fft < 4:
+        raise ValueError(f"n_fft must be >= 4, got {n_fft}")
+    if not (-0.75 < alpha_grp <= 4.0):
+        raise ValueError(f"alpha_grp must lie in (-0.75, 4.0], got {alpha_grp}")
+    if w_star_grp <= 0.0:
+        raise ValueError(f"w_star_grp must be positive, got {w_star_grp}")
+
+    lo_cut = 0.0 if w_min_grp is None else float(w_min_grp)
+    if lo_cut < 0.0:
+        raise ValueError(f"w_min_grp must be non-negative, got {w_min_grp}")
+    if w_max_grp is not None and float(w_max_grp) <= lo_cut:
+        raise ValueError(f"w_max_grp ({w_max_grp}) must exceed w_min_grp ({lo_cut})")
+
+    dx_f = float(dx)
+    ws_f = float(w_star_grp)
+    a_mass = 1.0 + float(alpha_grp)
+    w_pos = np.arange(1, n_fft, dtype=np.float64) * dx_f
+    edges_hi = (np.arange(1, n_fft, dtype=np.float64) + 0.5) * dx_f
+    edges_lo = np.empty_like(edges_hi)
+    edges_lo[0] = 0.0
+    edges_lo[1:] = edges_hi[:-1]
+
+    if lo_cut > 0.0:
+        edges_lo = np.maximum(edges_lo, lo_cut)
+        edges_hi = np.maximum(edges_hi, lo_cut)
+    if w_max_grp is not None:
+        hi_cut = float(w_max_grp)
+        edges_lo = np.minimum(edges_lo, hi_cut)
+        edges_hi = np.minimum(edges_hi, hi_cut)
+
+    mass = np.maximum(gammainc(a_mass, edges_hi / ws_f) - gammainc(a_mass, edges_lo / ws_f), 0.0)
+    total_mass = float(np.sum(mass))
+    if not math.isfinite(total_mass) or total_mass <= 0.0:
+        raise ValueError(
+            f"Galaxy-group jump measure has zero mass on grid "
+            f"(alpha_grp={alpha_grp}, w_star_grp={w_star_grp}, "
+            f"w_min_grp={w_min_grp}, w_max_grp={w_max_grp})"
+        )
+
+    nu_unit = np.zeros(n_fft, dtype=np.float64)
+    nu_unit[1:] = (mass / total_mass) / w_pos
+    return nu_unit
+
+
 def _discrete_group_levy_measure_unit(
     x_grid: FloatArray,
     alpha_grp: float,
     w_star_grp: float,
+    *,
+    w_min_grp: float | None = None,
+    w_max_grp: float | None = None,
 ) -> tuple[FloatArray, float, float]:
-    """Build discrete tempered-stable/Gamma galaxy-group jump measure normalized to sum(x * nu) = 1.
-
-    Covers both tempered-stable (-1 < alpha_grp <= 0) and tempered-Gamma (alpha_grp > 0)
-    regimes smoothly on the positive grid x_k = k * dw (k >= 1).
-    """
+    """Build exact cell-integrated unit-mean galaxy-group measure and its 2nd/3rd moments."""
+    dx = float(x_grid[1] - x_grid[0])
+    nu_full = discrete_tempered_group_jump_weights(
+        dx,
+        int(x_grid.size),
+        alpha_grp,
+        w_star_grp,
+        w_min_grp=w_min_grp,
+        w_max_grp=w_max_grp,
+    )
     xk = x_grid[1:]
-    ws = max(float(w_star_grp), 1e-4)
-    lnu = (float(alpha_grp) - 1.0) * np.log(xk) - xk / ws
-    lnu = lnu - float(np.max(lnu))
-    nu_k = np.exp(lnu)
-    s1 = float(np.sum(nu_k * xk))
-    nu_k = nu_k / max(s1, 1e-30)
-
-    nu_full = np.zeros_like(x_grid, dtype=np.float64)
-    nu_full[1:] = nu_k
+    nu_k = nu_full[1:]
     w_eff_u = float(np.sum(nu_k * (xk * xk)))
     m3_u = float(np.sum(nu_k * (xk * xk * xk)))
     return nu_full, w_eff_u, m3_u
@@ -623,15 +719,22 @@ def _solve_w_star_for_group_variance(
     x_grid: FloatArray,
     alpha_grp: float,
     w_eff_target: float,
+    *,
+    w_min_grp: float | None = None,
+    w_max_grp: float | None = None,
 ) -> tuple[float, FloatArray, float, float]:
     """Invert w_star_grp so discrete galaxy-group measure matches w_eff_target exactly."""
     w_star = max(float(w_eff_target) / max(float(alpha_grp) + 1.0, 0.10), 1e-3)
-    nu_u, w2_u, m3_u = _discrete_group_levy_measure_unit(x_grid, alpha_grp, w_star)
+    nu_u, w2_u, m3_u = _discrete_group_levy_measure_unit(
+        x_grid, alpha_grp, w_star, w_min_grp=w_min_grp, w_max_grp=w_max_grp
+    )
     for _ in range(8):
         if abs(w2_u / max(w_eff_target, 1e-9) - 1.0) < 1e-6:
             break
         w_star = max(w_star * (w_eff_target / max(w2_u, 1e-9)), 1e-4)
-        nu_u, w2_u, m3_u = _discrete_group_levy_measure_unit(x_grid, alpha_grp, w_star)
+        nu_u, w2_u, m3_u = _discrete_group_levy_measure_unit(
+            x_grid, alpha_grp, w_star, w_min_grp=w_min_grp, w_max_grp=w_max_grp
+        )
     return float(w_star), nu_u, w2_u, m3_u
 
 
@@ -675,24 +778,28 @@ def evaluate_cox_levy_lognormal_pdf(
     sigma_lss_sq: float,
     *,
     n_fft: int = 4096,
+    w_min_grp: float = 0.0,
+    w_max_grp: float | None = None,
     lambda_rnd_z_nodes: FloatArray | None = None,
     _psi_1g_unit_fft: ComplexArray | None = None,
 ) -> CoxLevyPdfEvaluation:
     """Evaluate the 1D FFT Cox-Levy + 1-bias Log-Normal random-sky distribution P(lambda_rnd).
 
     Combines the zero-parameter single-galaxy halo jump distribution ``p_1g(w)`` with a
-    discrete tempered-stable (``-1 < alpha_grp <= 0``) or tempered-Gamma (``alpha_grp > 0``)
-    galaxy-group jump measure, subordinated by a 1-bias Log-Normal LSS density field
-    whose fractional variance equals ``sigma_lss_sq``.
+    cell-integrated tempered-stable (``-0.75 < alpha_grp <= 0``) or tempered-Gamma
+    (``0 < alpha_grp <= 4.0``) galaxy-group jump measure, subordinated by a 1-bias
+    Log-Normal LSS density field whose fractional variance equals ``sigma_lss_sq``.
 
     Args:
         jump_dist: Precomputed blind ``SingleGalaxyJumpDistribution``.
         lambda_rnd: Mean random-sky richness in the slice.
         f_1g: Fraction of mean random-sky richness carried by single-galaxy halos in [0, 1].
-        alpha_grp: Galaxy-group Levy power-law index (strictly > -0.95).
+        alpha_grp: Canonical galaxy-group Levy index in ``(-0.75, 4.0]``.
         w_star_grp: Galaxy-group exponential cutoff richness scale w_{*,grp} > 0.
         sigma_lss_sq: Fractional correlated-structure variance sigma_lss^2 >= 0.
         n_fft: Full 1D FFT grid length (even integer >= ``len(jump_dist.p_1g_pmf)``).
+        w_min_grp: Lower galaxy-group jump truncation bound (>= 0).
+        w_max_grp: Optional upper rank-truncation bound for galaxy-group jumps.
         lambda_rnd_z_nodes: Optional 5-node Gauss-Legendre redshift-trend values
             ``lambda_bar(z_q)`` to average across a redshift gradient inside the slice.
 
@@ -704,8 +811,8 @@ def evaluate_cox_levy_lognormal_pdf(
         raise ValueError(f"lambda_rnd must be non-negative, got {lambda_rnd}")
     if not (0.0 <= f_1g <= 1.0):
         raise ValueError(f"f_1g must lie in [0, 1], got {f_1g}")
-    if alpha_grp <= -0.95:
-        raise ValueError(f"alpha_grp must exceed -0.95, got {alpha_grp}")
+    if not (-0.75 < alpha_grp <= 4.0):
+        raise ValueError(f"alpha_grp must lie in (-0.75, 4.0], got {alpha_grp}")
     if w_star_grp <= 0.0:
         raise ValueError(f"w_star_grp must be positive, got {w_star_grp}")
     if sigma_lss_sq < 0.0:
@@ -719,7 +826,13 @@ def evaluate_cox_levy_lognormal_pdf(
     )
 
     if (1.0 - f_1g) > 1e-9:
-        nu_unit, w_eff_u, m3_u = _discrete_group_levy_measure_unit(x_grid, alpha_grp, w_star_grp)
+        nu_unit, w_eff_u, m3_u = _discrete_group_levy_measure_unit(
+            x_grid,
+            alpha_grp,
+            w_star_grp,
+            w_min_grp=w_min_grp,
+            w_max_grp=w_max_grp,
+        )
         psi_grp_unit = np.asarray(np.fft.rfft(nu_unit) - float(np.sum(nu_unit)), dtype=np.complex128)
     else:
         w_eff_u = 0.0
@@ -779,8 +892,11 @@ class RandomSkyCalibrationConfig(BaseModel):
         use_z_mixing: Average the 1D FFT PDF across 5 Gauss-Legendre z-trend nodes.
         lock_variance: If ``True``, run the 2-parameter variance-locked hybrid fit
             (eliminating ``w_star_grp`` via the within-z variance or ``sum_w2`` identity).
+        w_min_grp: Lower truncation bound for galaxy-group jumps (>= 0).
+        w_max_grp: Optional upper rank-truncation bound for galaxy-group jumps.
         f_1g_bounds: Allowed ``(min, max)`` range for single-galaxy halo fraction f_1g.
-        alpha_grp_bounds: Allowed ``(min, max)`` range for galaxy-group index alpha_grp.
+        alpha_grp_bounds: Allowed ``(min, max)`` range for canonical galaxy-group index
+            ``alpha_grp`` inside ``(-0.75, 4.0]``.
         w_star_grp_bounds: Allowed ``(min, max)`` range for cutoff scale w_{*,grp}.
         maxiter: Maximum Nelder-Mead iterations per multistart optimization.
     """
@@ -792,8 +908,10 @@ class RandomSkyCalibrationConfig(BaseModel):
     n_fft: int = Field(default=4096, ge=256, le=32768)
     use_z_mixing: bool = True
     lock_variance: bool = False
+    w_min_grp: float = Field(default=0.0, ge=0.0)
+    w_max_grp: float | None = Field(default=None, gt=0.0)
     f_1g_bounds: tuple[float, float] = (0.15, 0.94)
-    alpha_grp_bounds: tuple[float, float] = (-0.75, 4.0)
+    alpha_grp_bounds: tuple[float, float] = (-0.74, 4.0)
     w_star_grp_bounds: tuple[float, float] = (0.25, 25.0)
     maxiter: int = Field(default=250, ge=20, le=2000)
 
@@ -801,10 +919,12 @@ class RandomSkyCalibrationConfig(BaseModel):
     def _validate_bounds(self) -> RandomSkyCalibrationConfig:
         if (self.n_fft % 2) != 0:
             raise ValueError(f"n_fft must be even, got {self.n_fft}")
+        if self.w_max_grp is not None and self.w_max_grp <= self.w_min_grp:
+            raise ValueError(f"w_max_grp ({self.w_max_grp}) must exceed w_min_grp ({self.w_min_grp})")
         if not (0.0 < self.f_1g_bounds[0] < self.f_1g_bounds[1] < 1.0):
             raise ValueError(f"Invalid f_1g_bounds: {self.f_1g_bounds}")
-        if not (-0.95 < self.alpha_grp_bounds[0] < self.alpha_grp_bounds[1]):
-            raise ValueError(f"Invalid alpha_grp_bounds: {self.alpha_grp_bounds}")
+        if not (-0.75 < self.alpha_grp_bounds[0] < self.alpha_grp_bounds[1] <= 4.0):
+            raise ValueError(f"Invalid alpha_grp_bounds (require (-0.75, 4.0]): {self.alpha_grp_bounds}")
         if not (0.0 < self.w_star_grp_bounds[0] < self.w_star_grp_bounds[1]):
             raise ValueError(f"Invalid w_star_grp_bounds: {self.w_star_grp_bounds}")
         return self
@@ -824,7 +944,7 @@ class RandomSkyCalibrationResult:
         sigma_lss_sq: Fractional LSS variance ``sigma_lss^2 = var_lss / lambda_rnd^2``.
         b_bar_lambda: Effective richness bias ``b_bar_lambda`` (``None`` in cosmology-free mode).
         f_1g: Fitted single-galaxy halo richness fraction.
-        alpha_grp: Fitted galaxy-group Levy index.
+        alpha_grp: Fitted canonical galaxy-group Levy index in ``(-0.75, 4.0]``.
         w_star_grp: Fitted galaxy-group exponential cutoff scale w_{*,grp}.
         ks_stat: Two-sided Kolmogorov-Smirnov distance between model CDF and empirical CDF.
         tail_prob_ge15_model: Model upper-tail probability P(lambda_rnd >= 15).
@@ -836,6 +956,10 @@ class RandomSkyCalibrationResult:
         neg_log_likelihood: Final Multinomial negative log-likelihood value.
         alpha_lss: Geometric LSS extrapolation factor xi^{WW}(0) / xi^{WW}(R_cal).
         var_pooled: Raw un-detrended slice variance (for redshift-gradient diagnostics).
+        p_1g_grid: Single-galaxy jump weight centers ``w_grid`` used in the fit.
+        p_1g_weights: Normalized single-galaxy jump PMF ``p_1g_pmf`` used in the fit.
+        w_min_grp: Lower galaxy-group jump truncation used in the fit.
+        w_max_grp: Optional upper galaxy-group rank truncation used in the fit.
     """
 
     lambda_rnd: float
@@ -859,6 +983,40 @@ class RandomSkyCalibrationResult:
     neg_log_likelihood: float
     alpha_lss: float
     var_pooled: float
+    p_1g_grid: FloatArray
+    p_1g_weights: FloatArray
+    w_min_grp: float = 0.0
+    w_max_grp: float | None = None
+
+    def to_sightline_kernel_config_dict(
+        self,
+        *,
+        w_max_grp: float | None = None,
+    ) -> dict[str, Any]:
+        """Return a dict matching Step 2's ``CoxLevyLogNormalKernelConfig`` schema.
+
+        Uses the locked canonical convention
+        ``nu_grp(dw) ~ w^(alpha_grp - 1) exp(-w / w_star_grp) dw`` with zero manual
+        remapping required between Step 1 and Step 2.
+
+        Args:
+            w_max_grp: Optional upper rank-truncation richness override (defaults to
+                ``self.w_max_grp``).
+
+        Returns:
+            Dictionary accepted directly by Step 2's ``CoxLevyLogNormalKernelConfig``.
+        """
+        return {
+            "kernel_type": "cox_levy_lognormal",
+            "alpha_grp": float(self.alpha_grp),
+            "w_star_grp": float(self.w_star_grp),
+            "f_1g": float(self.f_1g),
+            "sigma_lss_sq": float(self.sigma_lss_sq),
+            "p_1g_grid": [float(v) for v in self.p_1g_grid],
+            "p_1g_weights": [float(v) for v in self.p_1g_weights],
+            "w_min_grp": float(self.w_min_grp),
+            "w_max_grp": self.w_max_grp if w_max_grp is None else float(w_max_grp),
+        }
 
 
 def _bin_pmf_to_hist(x_grid: FloatArray, pmf: FloatArray, edges: FloatArray) -> FloatArray:
@@ -983,7 +1141,13 @@ def calibrate_random_sky_cox_levy(
             f1g, a_grp = float(theta[0]), float(theta[1])
             if not (f_lo <= f1g <= f_hi and a_lo <= a_grp <= a_hi):
                 return 1e12
-            w_star, _, _, _ = _solve_w_star_for_group_variance(x_grid, a_grp, _target_w_eff_grp(f1g))
+            w_star, _, _, _ = _solve_w_star_for_group_variance(
+                x_grid,
+                a_grp,
+                _target_w_eff_grp(f1g),
+                w_min_grp=cfg.w_min_grp,
+                w_max_grp=cfg.w_max_grp,
+            )
             ev = evaluate_cox_levy_lognormal_pdf(
                 jump_dist,
                 lam_mean,
@@ -992,6 +1156,8 @@ def calibrate_random_sky_cox_levy(
                 w_star,
                 sigma_lss_sq,
                 n_fft=cfg.n_fft,
+                w_min_grp=cfg.w_min_grp,
+                w_max_grp=cfg.w_max_grp,
                 lambda_rnd_z_nodes=z_lams,
                 _psi_1g_unit_fft=psi_1g_unit,
             )
@@ -1013,7 +1179,13 @@ def calibrate_random_sky_cox_levy(
 
         f_hat = float(best_res.x[0])
         a_hat = float(best_res.x[1])
-        w_star_hat, _, _, _ = _solve_w_star_for_group_variance(x_grid, a_hat, _target_w_eff_grp(f_hat))
+        w_star_hat, _, _, _ = _solve_w_star_for_group_variance(
+            x_grid,
+            a_hat,
+            _target_w_eff_grp(f_hat),
+            w_min_grp=cfg.w_min_grp,
+            w_max_grp=cfg.w_max_grp,
+        )
     else:
         def _neg_ll_3p(theta: FloatArray) -> float:
             f1g, a_grp, ln_ws = float(theta[0]), float(theta[1]), float(theta[2])
@@ -1027,6 +1199,8 @@ def calibrate_random_sky_cox_levy(
                 math.exp(ln_ws),
                 sigma_lss_sq,
                 n_fft=cfg.n_fft,
+                w_min_grp=cfg.w_min_grp,
+                w_max_grp=cfg.w_max_grp,
                 lambda_rnd_z_nodes=z_lams,
                 _psi_1g_unit_fft=psi_1g_unit,
             )
@@ -1070,6 +1244,8 @@ def calibrate_random_sky_cox_levy(
         w_star_hat,
         sigma_lss_sq,
         n_fft=cfg.n_fft,
+        w_min_grp=cfg.w_min_grp,
+        w_max_grp=cfg.w_max_grp,
         lambda_rnd_z_nodes=z_lams,
         _psi_1g_unit_fft=psi_1g_unit,
     )
@@ -1099,4 +1275,8 @@ def calibrate_random_sky_cox_levy(
         neg_log_likelihood=float(best_res.fun),
         alpha_lss=alpha_lss,
         var_pooled=var_pooled,
+        p_1g_grid=jump_dist.w_grid.copy(),
+        p_1g_weights=jump_dist.p_1g_pmf.copy(),
+        w_min_grp=float(cfg.w_min_grp),
+        w_max_grp=cfg.w_max_grp,
     )
